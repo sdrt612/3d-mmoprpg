@@ -1253,8 +1253,15 @@ export function GamePanels({
                   </div>
 
                   <p className="text-xs text-[#9dc4b1] leading-relaxed">
-                    所有小怪与首领已强化至 <span className="text-[#ffcf78] font-bold">10 倍生命</span> 与{' '}
-                    <span className="text-[#ff8566] font-bold">2 倍攻击</span>，黑暗深渊地图面积进一步扩大 4 倍。邀请最多 4 位冒险者实时同屏协同攻克八狱魔神，共享首领血条与全队技能特效！
+                    所有小怪与首领全队完全同步（位置、招式前摇、血量、击杀实时一致），并在现有 10 倍血量 / 2 倍攻击基础上按人数动态调整：
+                    <span className="text-[#ffcf78] font-bold">2人 1.5倍</span> ·{' '}
+                    <span className="text-[#ffaa55] font-bold">3人 2.0倍</span> ·{' '}
+                    <span className="text-[#ff7855] font-bold">4人 3.0倍</span>。
+                    {coop.connected && (
+                      <span className="ml-1.5 font-mono font-bold text-[#ffe399]">
+                        当前动态难度：怪物血攻 ×{(coop.partyScale || 1).toFixed(1)}
+                      </span>
+                    )}
                   </p>
 
                   {coop.error && (

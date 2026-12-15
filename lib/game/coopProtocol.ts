@@ -1,6 +1,18 @@
-import type { ClassId } from './types';
+import type { ClassId, EnemyArchetypeId } from './types';
 
 export const MAX_PLAYERS_PER_ROOM = 4;
+
+/**
+ * Dynamic co-op difficulty multiplier applied on top of existing monster/boss HP & ATK:
+ * 1 player -> 1.0x | 2 players -> 1.5x | 3 players -> 2.0x | 4 players -> 3.0x
+ */
+export function getPartyScalingMultiplier(playerCount: number): number {
+  const count = Math.max(1, Math.min(MAX_PLAYERS_PER_ROOM, Math.floor(playerCount || 1)));
+  if (count >= 4) return 3.0;
+  if (count === 3) return 2.0;
+  if (count === 2) return 1.5;
+  return 1.0;
+}
 
 export type CoopSceneMode = 'campaign' | 'dungeon' | 'boss_arena' | 'dark_abyss';
 
@@ -29,12 +41,67 @@ export interface CoopPlayerState {
   alive: boolean;
 }
 
+export type CoopEnemyAnimState =
+  | 'idle'
+  | 'walk'
+  | 'windup'
+  | 'cast'
+  | 'charge'
+  | 'leap'
+  | 'breath'
+  | 'stunned';
+
 export interface CoopEntityState {
   syncKey: string;
   hp: number;
   maxHp: number;
+  baseMaxHp: number;
   killed: boolean;
   isBoss: boolean;
+  isElite?: boolean;
+  archetype?: EnemyArchetypeId;
+  bossId?: string;
+  abyssZoneOrder?: number;
+  x?: number;
+  z?: number;
+  yaw?: number;
+  arcY?: number;
+  animState?: CoopEnemyAnimState;
+  stunned?: boolean;
+}
+
+export interface CoopEnemySyncInput {
+  syncKey: string;
+  x: number;
+  z: number;
+  yaw: number;
+  arcY?: number;
+  hp: number;
+  maxHp: number;
+  baseMaxHp: number;
+  killed: boolean;
+  isBoss: boolean;
+  isElite?: boolean;
+  archetype?: EnemyArchetypeId;
+  bossId?: string;
+  abyssZoneOrder?: number;
+  animState: CoopEnemyAnimState;
+  stunned: boolean;
+}
+
+export interface CoopEnemyActionPayload {
+  syncKey: string;
+  action: 'windup' | 'resolve' | 'ranged' | 'melee' | 'stage_boss';
+  windupKind?: string;
+  duration?: number;
+  x: number;
+  z: number;
+  dirX: number;
+  dirZ: number;
+  targetX: number;
+  targetZ: number;
+  damage: number;
+  bossId?: string;
   abyssZoneOrder?: number;
 }
 
@@ -51,6 +118,7 @@ export interface CoopRoomSummary {
   roomId: string;
   playerCount: number;
   maxPlayers: number;
+  partyScale: number;
   hostName: string;
   scene: CoopSceneState;
 }
@@ -72,6 +140,7 @@ export interface CoopDamageBroadcast {
   syncKey: string;
   hp: number;
   maxHp: number;
+  baseMaxHp: number;
   killed: boolean;
   damage: number;
   isCrit: boolean;
@@ -130,11 +199,22 @@ export type ClientToServerMsg =
       syncKey: string;
       damage: number;
       maxHp: number;
+      baseMaxHp?: number;
       isBoss: boolean;
       isCrit: boolean;
       x: number;
       z: number;
       abyssZoneOrder?: number;
+    }
+  | {
+      type: 'world:sync';
+      stageKills?: number;
+      bossSpawned?: boolean;
+      entities: CoopEnemySyncInput[];
+    }
+  | {
+      type: 'enemy:action';
+      payload: CoopEnemyActionPayload;
     }
   | {
       type: 'scene:change';
@@ -152,6 +232,9 @@ export type ServerToClientMsg =
       selfId: string;
       hostId: string;
       maxPlayers: number;
+      partyScale: number;
+      stageKills: number;
+      bossSpawned: boolean;
       scene: CoopSceneState;
       players: CoopPlayerState[];
       entities: CoopEntityState[];
@@ -165,6 +248,8 @@ export type ServerToClientMsg =
   | {
       type: 'player:joined';
       player: CoopPlayerState;
+      partyScale: number;
+      entities: CoopEntityState[];
     }
   | {
       type: 'player:updated';
@@ -174,6 +259,8 @@ export type ServerToClientMsg =
       type: 'player:left';
       playerId: string;
       hostId: string;
+      partyScale: number;
+      entities: CoopEntityState[];
     }
   | {
       type: 'player:skill';
@@ -184,9 +271,21 @@ export type ServerToClientMsg =
       update: CoopDamageBroadcast;
     }
   | {
+      type: 'world:state';
+      partyScale: number;
+      stageKills: number;
+      bossSpawned: boolean;
+      entities: CoopEntityState[];
+    }
+  | {
+      type: 'enemy:action';
+      payload: CoopEnemyActionPayload;
+    }
+  | {
       type: 'scene:changed';
       scene: CoopSceneState;
       byPlayerName: string;
+      partyScale: number;
     }
   | {
       type: 'chat:msg';

@@ -49,6 +49,11 @@ import {
   type QuadrupedBossAnimator,
 } from './glbBosses';
 import {
+  instantiateBarbarianHero,
+  preloadBarbarianHero,
+  type GlbHeroAnimator,
+} from './glbHero';
+import {
   DARK_ABYSS_LANDMARKS,
   DARK_ABYSS_ROUTE_ENCOUNTERS,
   DARK_ABYSS_ZONES,
@@ -84,6 +89,9 @@ import type {
 } from './types';
 import type {
   CoopDamageBroadcast,
+  CoopEnemyActionPayload,
+  CoopEnemyAnimState,
+  CoopEnemySyncInput,
   CoopEntityState,
   CoopPlayerState,
   CoopSceneState,
@@ -113,6 +121,8 @@ interface RemoteHeroActor {
   anim: CoopPlayerState['anim'];
   alive: boolean;
   walkPhase: number;
+  glbAnimator?: GlbHeroAnimator;
+  lastGlbAnim?: CoopPlayerState['anim'];
 }
 
 interface ActiveEnemy {
@@ -137,10 +147,12 @@ interface ActiveEnemy {
   yaw: number;
   hp: number;
   maxHp: number;
+  baseMaxHp: number;
   stagger: number;
   maxStagger: number;
   stunTimer: number;
   damage: number;
+  baseDamage: number;
   armor: number;
   speed: number;
   attackCooldown: number;
@@ -169,6 +181,12 @@ interface ActiveEnemy {
   breathTickTimer: number;
   breathBaseYaw: number;
   abilityIndex: number;
+  // Multiplayer shared-world interpolation state (non-host clients)
+  netTargetX: number;
+  netTargetZ: number;
+  netTargetYaw: number;
+  netArcY: number;
+  netAnimState: CoopEnemyAnimState;
 }
 
 interface ActiveProjectile {
@@ -294,12 +312,19 @@ export interface EngineCallbacks {
     syncKey: string;
     damage: number;
     maxHp: number;
+    baseMaxHp?: number;
     isBoss: boolean;
     isCrit: boolean;
     x: number;
     z: number;
     abyssZoneOrder?: number;
   }) => void;
+  onLocalWorldSync?: (payload: {
+    stageKills: number;
+    bossSpawned: boolean;
+    entities: CoopEnemySyncInput[];
+  }) => void;
+  onLocalEnemyAction?: (payload: CoopEnemyActionPayload) => void;
 }
 
 const PARTICLE_POOL_SIZE = 280;
@@ -349,6 +374,11 @@ export class SanctumArpgEngine {
   private vfxGroup = new THREE.Group();
   private vfx!: ArpgVfxManager;
   private remoteHeroes = new Map<string, RemoteHeroActor>();
+  private coopConnected = false;
+  private coopIsHost = false;
+  private coopPartyScale = 1.0;
+  private coopWorldSyncAccum = 0;
+  private coopSummonSeq = 0;
   private coopStateEmitAccum = 0;
   private lastHeroX = 0;
   private lastHeroZ = 8;
@@ -376,6 +406,8 @@ export class SanctumArpgEngine {
 
   // Hero spatial & PoE2 combat runtime
   private heroRig!: CharacterRig;
+  private heroGlbAnimator: GlbHeroAnimator | null = null;
+  private heroRigGen = 0;
   private heroX = 0;
   private heroZ = 8;
   private heroYaw = Math.PI;
@@ -467,6 +499,7 @@ export class SanctumArpgEngine {
     this.initRendererAndScene();
     this.vfx = new ArpgVfxManager(this.scene);
     this.initParticlePool();
+    preloadBarbarianHero();
     this.rebuildHeroMesh();
     this.loadCampaignAct(0, false);
     this.bindEvents();
@@ -641,13 +674,37 @@ export class SanctumArpgEngine {
   }
 
   private rebuildHeroMesh() {
+    this.heroRigGen += 1;
+    const rigGen = this.heroRigGen;
+    if (this.heroGlbAnimator) {
+      this.heroGlbAnimator.dispose();
+      this.heroGlbAnimator = null;
+    }
     if (this.heroRig) {
       this.entityGroup.remove(this.heroRig.root);
     }
-    this.heroRig = buildHeroModel(this.saveState.classId, this.shadowTex);
+    const nextRig = buildHeroModel(this.saveState.classId, this.shadowTex);
+    this.heroRig = nextRig;
     this.heroRig.root.position.set(this.heroX, 0, this.heroZ);
     this.heroRig.root.rotation.y = this.heroYaw;
     this.entityGroup.add(this.heroRig.root);
+
+    if (this.saveState.classId === 'barbarian') {
+      instantiateBarbarianHero()
+        .then((anim) => {
+          if (this.disposed || rigGen !== this.heroRigGen || this.heroRig !== nextRig) {
+            anim.dispose();
+            return;
+          }
+          nextRig.body.visible = false;
+          nextRig.root.add(anim.root);
+          this.heroGlbAnimator = anim;
+          anim.update(0.001);
+        })
+        .catch(() => {
+          // Keep procedural Barbarian fallback rig if GLB fails to load
+        });
+    }
   }
 
   public syncSaveState(newSave: HeroSaveState, rebuildModelIfClassChanged = false) {
@@ -917,7 +974,13 @@ export class SanctumArpgEngine {
       const dist = 16 + (i % 3) * 9;
       const ex = Math.cos(angle) * dist * (i % 2 === 0 ? 1 : -1) * 0.9;
       const ez = -Math.abs(Math.sin(angle) * dist) - 4;
-      this.spawnEnemy(archetypes[i % archetypes.length], ex, ez, i === 4 || i === 9);
+      this.spawnEnemy(
+        archetypes[i % archetypes.length],
+        ex,
+        ez,
+        i === 4 || i === 9,
+        `mob:campaign:${this.actIndex}:${i}`
+      );
     }
 
     if (notify) {
@@ -1058,9 +1121,15 @@ export class SanctumArpgEngine {
     this.heroRig.root.position.set(this.heroX, 0, this.heroZ);
     this.heroRig.root.rotation.y = this.heroYaw;
 
-    for (const sp of grid.enemySpawns) {
-      this.spawnEnemy(sp.archetype, sp.x, sp.z, sp.isElite);
-    }
+    grid.enemySpawns.forEach((sp, idx) => {
+      this.spawnEnemy(
+        sp.archetype,
+        sp.x,
+        sp.z,
+        sp.isElite,
+        `mob:dungeon:${this.dungeonTier}:${idx}`
+      );
+    });
 
     this.showToast(`已开启第 ${this.dungeonTier} 层秘境地下城！按 Shift 翻滚闪避强敌重击`);
     this.emitHudSnapshot();
@@ -1466,7 +1535,14 @@ export class SanctumArpgEngine {
       juggernaut: 48,
     };
 
-    const maxHp = Math.round(baseHpByType[archetype] * tierScale * eliteMult);
+    const baseMaxHp = Math.round(baseHpByType[archetype] * tierScale * eliteMult);
+    const baseDamage = Math.round(
+      dmgByType[archetype] * (0.85 + tierScale * 0.32) * (isElite ? 1.3 : 1)
+    );
+    const scale = this.coopPartyScale || 1;
+    const maxHp = Math.max(1, Math.round(baseMaxHp * scale));
+    const damage = Math.max(1, Math.round(baseDamage * scale));
+
     const model = buildEnemyModel(archetype, act.biome, isElite, this.shadowTex);
     model.root.position.set(x, 0, z);
     this.entityGroup.add(model.root);
@@ -1489,10 +1565,12 @@ export class SanctumArpgEngine {
       yaw: 0,
       hp: maxHp,
       maxHp,
+      baseMaxHp,
       stagger: 0,
       maxStagger: isElite ? 120 : 65,
       stunTimer: 0,
-      damage: Math.round(dmgByType[archetype] * (0.85 + tierScale * 0.32) * (isElite ? 1.3 : 1)),
+      damage,
+      baseDamage,
       armor: Math.round((archetype === 'juggernaut' ? 28 : 10) * tierScale),
       speed: speedByType[archetype],
       attackCooldown: 0.6 + Math.random() * 0.8,
@@ -1519,11 +1597,20 @@ export class SanctumArpgEngine {
       breathTickTimer: 0,
       breathBaseYaw: 0,
       abilityIndex: 0,
+      netTargetX: x,
+      netTargetZ: z,
+      netTargetYaw: 0,
+      netArcY: 0,
+      netAnimState: 'idle',
     });
   }
 
-  private spawnStageBoss() {
-    if (this.bossSpawned) return;
+  private spawnStageBoss(overrideBossId?: string, overrideX?: number, overrideZ?: number) {
+    if (this.bossSpawned && !overrideBossId) return;
+    if (this.enemies.some((e) => e.isBoss && e.koTimer === 0)) {
+      this.bossSpawned = true;
+      return;
+    }
     this.bossSpawned = true;
 
     const act = ACTS[this.actIndex];
@@ -1552,13 +1639,56 @@ export class SanctumArpgEngine {
       }
     }
 
-    const spawnX = this.mode === 'dungeon' && this.dungeonGrid ? this.dungeonGrid.bossPos.x : 0;
-    const spawnZ =
-      this.mode === 'dungeon' && this.dungeonGrid
-        ? this.dungeonGrid.bossPos.z
-        : Math.max(-36, this.heroZ - 14);
+    if (overrideBossId) {
+      const pinnacleMatch = PINNACLE_BOSSES.find((b) => b.id === overrideBossId);
+      const actMatch = ACTS.find((a) => a.boss.id === overrideBossId)?.boss;
+      if (pinnacleMatch && this.mode === 'dungeon') {
+        bossDef = {
+          ...pinnacleMatch,
+          title: `第 ${this.dungeonTier} 层裂隙魔神 · ${pinnacleMatch.title}`,
+          hp: Math.round(pinnacleMatch.hp * (0.78 + (this.dungeonTier - 1) * 0.28)),
+          damage: Math.round(pinnacleMatch.damage * (0.9 + (this.dungeonTier - 1) * 0.16)),
+        };
+      } else if (pinnacleMatch) {
+        bossDef = pinnacleMatch;
+      } else if (actMatch && this.mode === 'dungeon') {
+        bossDef = {
+          ...actMatch,
+          name: `秘境守护者·${actMatch.name}`,
+          title: `第 ${this.dungeonTier} 层裂隙领主`,
+          hp: Math.round(10500 * tierMult),
+          damage: Math.round(56 * (1 + (this.dungeonTier - 1) * 0.2)),
+        };
+      } else if (actMatch) {
+        bossDef = actMatch;
+      }
+    }
 
-    this.spawnBossEntity(bossDef, spawnX, spawnZ);
+    const spawnX =
+      overrideX ?? (this.mode === 'dungeon' && this.dungeonGrid ? this.dungeonGrid.bossPos.x : 0);
+    const spawnZ =
+      overrideZ ??
+      (this.mode === 'dungeon' && this.dungeonGrid
+        ? this.dungeonGrid.bossPos.z
+        : Math.max(-36, this.heroZ - 14));
+
+    const bossSyncKey = `boss:${bossDef.id}`;
+    this.spawnBossEntity(bossDef, spawnX, spawnZ, undefined, false, bossSyncKey);
+
+    if (!overrideBossId && this.isCoopAuthoritative()) {
+      this.callbacks.onLocalEnemyAction?.({
+        syncKey: bossSyncKey,
+        action: 'stage_boss',
+        x: spawnX,
+        z: spawnZ,
+        dirX: 0,
+        dirZ: 1,
+        targetX: spawnX,
+        targetZ: spawnZ,
+        damage: Math.round(bossDef.damage * (this.coopPartyScale || 1)),
+        bossId: bossDef.id,
+      });
+    }
   }
 
   private spawnBossEntity(
@@ -1566,7 +1696,8 @@ export class SanctumArpgEngine {
     spawnX: number,
     spawnZ: number,
     abyssZoneOrder?: number,
-    deferGlbLoad = false
+    deferGlbLoad = false,
+    syncKeyOverride?: string
   ) {
     const abyssRig =
       bossDef.abyssVisualKind && !bossDef.modelUrl
@@ -1580,9 +1711,15 @@ export class SanctumArpgEngine {
       ? Math.atan2(9.5, 14.5)
       : Math.atan2(this.heroX - spawnX, this.heroZ - spawnZ);
 
+    const baseMaxHp = Math.max(1, Math.round(bossDef.hp));
+    const baseDamage = Math.max(1, Math.round(bossDef.damage));
+    const scale = this.coopPartyScale || 1;
+    const scaledMaxHp = Math.max(1, Math.round(baseMaxHp * scale));
+    const scaledDamage = Math.max(1, Math.round(baseDamage * scale));
+
     const enemy: ActiveEnemy = {
       id: this.nextEnemyId++,
-      syncKey: `boss:${bossDef.id}`,
+      syncKey: syncKeyOverride ?? `boss:${bossDef.id}`,
       archetype: 'juggernaut',
       name: bossDef.name,
       isElite: true,
@@ -1598,12 +1735,14 @@ export class SanctumArpgEngine {
       vx: 0,
       vz: 0,
       yaw: initialYaw,
-      hp: bossDef.hp,
-      maxHp: bossDef.hp,
+      hp: scaledMaxHp,
+      maxHp: scaledMaxHp,
+      baseMaxHp,
       stagger: 0,
       maxStagger: bossDef.modelUrl || abyssRig ? 220 : 160 + this.actIndex * 45,
       stunTimer: 0,
-      damage: bossDef.damage,
+      damage: scaledDamage,
+      baseDamage,
       armor: 30 + this.actIndex * 12,
       speed: bossDef.moveSpeed,
       attackCooldown: bossDef.modelUrl || abyssRig ? 1.9 : 1.5,
@@ -1630,6 +1769,11 @@ export class SanctumArpgEngine {
       breathTickTimer: 0,
       breathBaseYaw: 0,
       abilityIndex: 0,
+      netTargetX: spawnX,
+      netTargetZ: spawnZ,
+      netTargetYaw: initialYaw,
+      netArcY: 0,
+      netAnimState: 'idle',
     };
 
     enemy.mesh.rotation.y = enemy.yaw;
@@ -1741,6 +1885,15 @@ export class SanctumArpgEngine {
     this.heroInvuln = Math.max(this.heroInvuln, DODGE_DURATION + 0.08);
     this.moveTarget = null;
     this.dodgeAfterimageTimer = 0;
+
+    if (this.heroGlbAnimator) {
+      const rollDur = this.heroGlbAnimator.getClipDuration('roll');
+      this.heroGlbAnimator.triggerAction('roll', {
+        timeScale: rollDur / DODGE_DURATION,
+        fadeIn: 0.05,
+        forceRestart: true,
+      });
+    }
 
     const accentHex = parseInt(CLASSES[this.saveState.classId].accentHex.slice(1), 16);
     this.audio.playSwing(false);
@@ -1857,6 +2010,14 @@ export class SanctumArpgEngine {
     this.heroAttackCd = cls.basicAttackType === 'melee' ? 0.34 : 0.38;
     this.heroSwingAnim = 0.24;
 
+    if (this.heroGlbAnimator) {
+      this.heroGlbAnimator.triggerAction('slash', {
+        timeScale: 1.85,
+        fadeIn: 0.06,
+        forceRestart: true,
+      });
+    }
+
     const { dx, dz } = this.getAimDirection();
     this.heroYaw = Math.atan2(dx, dz);
     const accentHex = parseInt(cls.accentHex.slice(1), 16);
@@ -1937,6 +2098,42 @@ export class SanctumArpgEngine {
     this.heroMana -= eff.manaCost;
     this.skillCooldowns[skill.id] = eff.cooldown;
     this.heroSwingAnim = 0.3;
+
+    if (this.heroGlbAnimator) {
+      if (
+        skill.kind === 'execute_slam' ||
+        skill.kind === 'earthshatter' ||
+        skill.kind === 'sunder_quake'
+      ) {
+        this.heroGlbAnimator.triggerAction('heavy_attack', {
+          timeScale: 1.65,
+          fadeIn: 0.06,
+          forceRestart: true,
+        });
+      } else if (skill.kind === 'leap') {
+        this.heroGlbAnimator.triggerAction('jump', {
+          timeScale: 1.6,
+          fadeIn: 0.05,
+          forceRestart: true,
+        });
+      } else if (
+        skill.kind === 'furious_charge' ||
+        skill.kind === 'ancestral_totem' ||
+        skill.kind === 'warcry'
+      ) {
+        this.heroGlbAnimator.triggerAction('charge', {
+          timeScale: 1.55,
+          fadeIn: 0.07,
+          forceRestart: true,
+        });
+      } else {
+        this.heroGlbAnimator.triggerAction('slash', {
+          timeScale: 1.7,
+          fadeIn: 0.06,
+          forceRestart: true,
+        });
+      }
+    }
 
     const { dx, dz, targetEnemy } = this.getAimDirection();
     this.heroYaw = Math.atan2(dx, dz);
@@ -2880,6 +3077,7 @@ export class SanctumArpgEngine {
         syncKey: enemy.syncKey,
         damage,
         maxHp: enemy.maxHp,
+        baseMaxHp: enemy.baseMaxHp,
         isBoss: enemy.isBoss,
         isCrit,
         x: enemy.x,
@@ -3025,7 +3223,7 @@ export class SanctumArpgEngine {
     } else {
       if (this.mode !== 'dark_abyss') {
         this.stageKills += 1;
-        if (!this.bossSpawned && this.stageKills >= this.stageKillGoal) {
+        if (this.isCoopAuthoritative() && !this.bossSpawned && this.stageKills >= this.stageKillGoal) {
           this.spawnStageBoss();
         }
       }
@@ -3053,6 +3251,13 @@ export class SanctumArpgEngine {
     this.heroInvuln = 0.25;
     this.shakeTrauma = Math.min(1, this.shakeTrauma + 0.34);
     this.audio.playHit(true);
+    if (this.heroGlbAnimator) {
+      this.heroGlbAnimator.triggerAction('hit', {
+        timeScale: 1.4,
+        fadeIn: 0.06,
+        forceRestart: false,
+      });
+    }
     this.spawnParticles(this.heroX, 1.1, this.heroZ, 12, 0xff2233, 5.2, 0.9);
     this.emitDamageNumber(this.heroX, 2.2, this.heroZ, `-${dmg}`, 'enemyHit');
 
@@ -3309,6 +3514,11 @@ export class SanctumArpgEngine {
     this.heroRig.root.position.set(2.55, 0, 4.45);
     this.heroRig.root.rotation.y = Math.sin(this.titleOrbitAngle * 0.8) * 0.3 + 0.15;
     this.heroLight.position.set(2.55, 3.4, 5.2);
+    if (this.heroGlbAnimator) {
+      this.heroGlbAnimator.setLocomotion(false);
+      this.heroGlbAnimator.setStatusGlow(0, false);
+      this.heroGlbAnimator.update(dt);
+    }
 
     const tSec = performance.now() * 0.001;
     this.animatedFlames.forEach((fl, idx) => {
@@ -3495,20 +3705,27 @@ export class SanctumArpgEngine {
 
     // Animate Hero Rig
     this.heroRig.root.position.set(this.heroX, 0, this.heroZ);
-    const stride = moveX !== 0 || moveZ !== 0 ? Math.sin(this.heroWalkPhase) * 0.45 : 0;
-    this.heroRig.leftLeg.rotation.x = stride;
-    this.heroRig.rightLeg.rotation.x = -stride;
-    this.heroRig.rightArm.rotation.x =
-      this.heroSwingAnim > 0
-        ? -1.45 * Math.sin((this.heroSwingAnim / 0.24) * Math.PI)
-        : -stride * 0.4;
-    this.heroRig.leftArm.rotation.x = stride * 0.35;
+    if (this.heroGlbAnimator) {
+      const isMoving = this.dodgeTimer <= 0 && (moveX !== 0 || moveZ !== 0);
+      this.heroGlbAnimator.setLocomotion(isMoving, this.whirlwindTimer > 0 ? 1.25 : 1.05);
+      this.heroGlbAnimator.setStatusGlow(this.heroHitFlash, this.heroFuryBuffTimer > 0);
+      this.heroGlbAnimator.update(dt);
+    } else {
+      const stride = moveX !== 0 || moveZ !== 0 ? Math.sin(this.heroWalkPhase) * 0.45 : 0;
+      this.heroRig.leftLeg.rotation.x = stride;
+      this.heroRig.rightLeg.rotation.x = -stride;
+      this.heroRig.rightArm.rotation.x =
+        this.heroSwingAnim > 0
+          ? -1.45 * Math.sin((this.heroSwingAnim / 0.24) * Math.PI)
+          : -stride * 0.4;
+      this.heroRig.leftArm.rotation.x = stride * 0.35;
 
-    for (const m of this.heroRig.hitFlashMaterials) {
-      m.emissive.setHex(
-        this.heroHitFlash > 0 ? 0xcc2222 : this.heroFuryBuffTimer > 0 ? 0x4a2a06 : 0x000000
-      );
-      m.emissiveIntensity = this.heroHitFlash > 0 ? 0.95 : this.heroFuryBuffTimer > 0 ? 0.45 : 0;
+      for (const m of this.heroRig.hitFlashMaterials) {
+        m.emissive.setHex(
+          this.heroHitFlash > 0 ? 0xcc2222 : this.heroFuryBuffTimer > 0 ? 0x4a2a06 : 0x000000
+        );
+        m.emissiveIntensity = this.heroHitFlash > 0 ? 0.95 : this.heroFuryBuffTimer > 0 ? 0.45 : 0;
+      }
     }
 
     this.heroLight.position.set(this.heroX, 3.4, this.heroZ);
@@ -3623,7 +3840,7 @@ export class SanctumArpgEngine {
     this.updateHammers(dt);
     this.updateSkeletons(dt);
 
-    if (this.mode === 'campaign' && !this.bossSpawned) {
+    if (this.mode === 'campaign' && !this.bossSpawned && this.isCoopAuthoritative()) {
       this.spawnAccum += dt;
       const alive = this.enemies.filter((e) => e.koTimer === 0).length;
       if (this.spawnAccum > 3.4 && alive < 10) {
@@ -3644,7 +3861,8 @@ export class SanctumArpgEngine {
             archetypes[Math.floor(Math.random() * archetypes.length)],
             sx,
             sz,
-            Math.random() < 0.22
+            Math.random() < 0.22,
+            `mob:wave:${this.actIndex}:${++this.coopSummonSeq}`
           );
         }
       }
@@ -3652,6 +3870,14 @@ export class SanctumArpgEngine {
 
     this.updateRemoteHeroes(dt);
     this.updateCamera(dt);
+
+    if (this.coopConnected && this.coopIsHost) {
+      this.coopWorldSyncAccum += dt;
+      if (this.coopWorldSyncAccum >= 0.095) {
+        this.coopWorldSyncAccum = 0;
+        this.emitHostWorldSync();
+      }
+    }
 
     this.coopStateEmitAccum += dt;
     if (this.coopStateEmitAccum >= 0.075) {
@@ -3691,6 +3917,7 @@ export class SanctumArpgEngine {
   private updateEnemies(dt: number) {
     let activeAttackTokens = 0;
     const maxAttackTokens = 4;
+    const isAuth = this.isCoopAuthoritative();
 
     for (let i = this.enemies.length - 1; i >= 0; i--) {
       const e = this.enemies[i];
@@ -3708,7 +3935,7 @@ export class SanctumArpgEngine {
         continue;
       }
 
-      // Tick Elemental Ailments & DoT (Ignite, Poison, Bleed)
+      // Tick Elemental Ailments & DoT (Host-authoritative or Solo)
       let hasDot = false;
       for (const key of Object.keys(e.ailments) as AilmentType[]) {
         const rem = e.ailments[key] ?? 0;
@@ -3717,7 +3944,7 @@ export class SanctumArpgEngine {
           if (key === 'ignite' || key === 'poison' || key === 'bleed') hasDot = true;
         }
       }
-      if (hasDot) {
+      if (isAuth && hasDot) {
         e.ailmentTickTimer -= dt;
         if (e.ailmentTickTimer <= 0) {
           e.ailmentTickTimer = 0.65;
@@ -3734,6 +3961,19 @@ export class SanctumArpgEngine {
                 : 0xd93848;
           this.spawnParticles(e.x, 1.3, e.z, 3, dotColor, 2.5, 0.65);
           this.emitDamageNumber(e.x, e.isBoss ? 3.5 : 1.9, e.z, `${dotDmg}`, 'ailment');
+          if (e.syncKey) {
+            this.callbacks.onLocalEntityDamage?.({
+              syncKey: e.syncKey,
+              damage: dotDmg,
+              maxHp: e.maxHp,
+              baseMaxHp: e.baseMaxHp,
+              isBoss: e.isBoss,
+              isCrit: false,
+              x: e.x,
+              z: e.z,
+              abyssZoneOrder: e.abyssZoneOrder,
+            });
+          }
           if (e.hp <= 0) {
             this.handleEnemyKilled(e);
             continue;
@@ -3787,6 +4027,183 @@ export class SanctumArpgEngine {
         }
       }
 
+      const localDist = Math.hypot(this.heroX - e.x, this.heroZ - e.z);
+
+      // Proximity lazy-loading of rigged GLB Bosses on every client as hero approaches
+      if (
+        this.mode === 'dark_abyss' &&
+        e.isBoss &&
+        e.bossDef?.modelUrl &&
+        !e.glbAnimator &&
+        !e.glbLoading &&
+        localDist < 82
+      ) {
+        this.attachGlbBossModel(e);
+      }
+
+      // Non-host clients mirror Host's shared world state & replay remote actions smoothly
+      if (!isAuth) {
+        const interp = Math.min(1, dt * 13);
+        const ndx = e.netTargetX - e.x;
+        const ndz = e.netTargetZ - e.z;
+        const ndist = Math.hypot(ndx, ndz);
+        if (ndist > 18) {
+          e.x = e.netTargetX;
+          e.z = e.netTargetZ;
+        } else {
+          e.x += ndx * interp;
+          e.z += ndz * interp;
+        }
+
+        let dyaw = e.netTargetYaw - e.yaw;
+        while (dyaw > Math.PI) dyaw -= Math.PI * 2;
+        while (dyaw < -Math.PI) dyaw += Math.PI * 2;
+        e.yaw += dyaw * Math.min(1, dt * 14);
+
+        // Tick local telegraph fade & active Boss cast effects triggered by Host enemy:action
+        if (e.windupTimer > 0) {
+          e.windupTimer = Math.max(0, e.windupTimer - dt);
+          if (e.telegraphMesh) {
+            const pct = 1 - Math.max(0, e.windupTimer / Math.max(0.05, e.windupDuration));
+            (e.telegraphMesh.material as THREE.MeshBasicMaterial).opacity = 0.25 + pct * 0.58;
+            if (e.windupTimer <= 0) {
+              this.vfxGroup.remove(e.telegraphMesh);
+              e.telegraphMesh = undefined;
+            }
+          }
+        }
+        if (e.leapTimer > 0) {
+          e.leapTimer = Math.max(0, e.leapTimer - dt);
+          if (e.leapTimer <= 0) {
+            this.vfx.spawnShockwave({
+              x: e.x,
+              z: e.z,
+              radius: 6.8,
+              colorA: 0xff4d1a,
+              colorB: 0xffe27a,
+              duration: 0.55,
+            });
+            this.vfx.spawnGroundHazard({
+              kind: 'fire',
+              x: e.x,
+              z: e.z,
+              radius: 4.2,
+              duration: 4.5,
+              damagePerTick: Math.round(e.damage * 0.42),
+              fromEnemy: true,
+            });
+            this.spawnParticles(e.x, 1.2, e.z, 26, 0xff6222, 8.8, 1.4);
+            if (Math.hypot(this.heroX - e.x, this.heroZ - e.z) <= 6.5) {
+              this.damageHero(e.damage * 1.45);
+            }
+            for (let k = 0; k < 8; k++) {
+              const a = (k / 8) * Math.PI * 2;
+              this.spawnProjectile({
+                x: e.x + Math.sin(a) * 1.4,
+                z: e.z + Math.cos(a) * 1.4,
+                vx: Math.sin(a) * 12.5,
+                vz: Math.cos(a) * 12.5,
+                fromPlayer: false,
+                damage: Math.round(e.damage * 0.85),
+                isCrit: false,
+                radius: 0.48,
+                life: 1.8,
+                pierce: false,
+                aoeOnHit: 0,
+                ailments: [],
+                staggerPower: 0,
+                colorHex: 0xff5418,
+              });
+            }
+            e.castAnimState = 'cast_slam';
+            e.castAnimTimer = 0.35;
+          }
+        }
+        if (e.breathTimer > 0) {
+          e.breathTimer = Math.max(0, e.breathTimer - dt);
+          const progress = 1 - e.breathTimer / 1.35;
+          const sweepYaw = e.breathBaseYaw + (progress - 0.5) * 1.22;
+          e.breathTickTimer -= dt;
+          if (e.breathTickTimer <= 0) {
+            e.breathTickTimer = 0.13;
+            const sx = Math.sin(sweepYaw);
+            const sz = Math.cos(sweepYaw);
+            this.spawnProjectile({
+              x: e.x + sx * 2.3,
+              z: e.z + sz * 2.3,
+              vx: sx * 15.5,
+              vz: sz * 15.5,
+              fromPlayer: false,
+              damage: Math.round(e.damage * 0.78),
+              isCrit: false,
+              radius: 0.56,
+              life: 1.25,
+              pierce: false,
+              aoeOnHit: 0,
+              ailments: [],
+              staggerPower: 0,
+              colorHex: 0xff5114,
+            });
+          }
+        }
+        if (e.chargeTime > 0) {
+          e.chargeTime = Math.max(0, e.chargeTime - dt);
+          if (Math.hypot(this.heroX - e.x, this.heroZ - e.z) < e.radius + 1.15) {
+            this.damageHero(e.damage * 1.35);
+            e.chargeTime = 0;
+          }
+        }
+        if (e.stunTimer > 0) {
+          e.stunTimer = Math.max(0, e.stunTimer - dt);
+        }
+        e.castAnimTimer = Math.max(0, e.castAnimTimer - dt);
+
+        e.mesh.position.set(e.x, e.netArcY || 0, e.z);
+        e.mesh.rotation.y = e.yaw;
+
+        const isMoving = ndist > 0.06 || e.netAnimState === 'walk' || e.netAnimState === 'charge';
+        if (e.glbAnimator) {
+          const anim: BossAnimState =
+            e.stunTimer > 0 || e.netAnimState === 'stunned'
+              ? 'stunned'
+              : e.castAnimTimer > 0
+                ? e.castAnimState
+                : e.netAnimState === 'leap'
+                  ? 'cast_leap'
+                  : e.netAnimState === 'breath'
+                    ? 'cast_breath'
+                    : e.netAnimState === 'charge'
+                      ? 'cast_charge'
+                      : e.windupTimer > 0 || e.netAnimState === 'windup'
+                        ? this.windupKindToAnimState(e.windupKind)
+                        : isMoving
+                          ? 'walk'
+                          : 'idle';
+          e.glbAnimator.setState(anim);
+          e.glbAnimator.update(dt, isMoving ? 1.0 : 0);
+        } else if (e.abyssRig) {
+          const abyssAnim: AbyssBossAnimState =
+            e.stunTimer > 0 || e.netAnimState === 'stunned'
+              ? 'stunned'
+              : e.windupTimer > 0 || e.netAnimState === 'windup'
+                ? 'windup'
+                : e.castAnimTimer > 0 || e.netAnimState === 'cast'
+                  ? 'cast'
+                  : isMoving
+                    ? 'walk'
+                    : 'idle';
+          e.abyssRig.animate(dt, this.runTimeSec, abyssAnim);
+        } else {
+          if (e.stunTimer > 0) {
+            e.body.rotation.z = Math.sin(this.runTimeSec * 22) * 0.14;
+          } else {
+            e.body.rotation.z = 0;
+            e.body.position.y = Math.abs(Math.sin(this.runTimeSec * 6 + e.id)) * 0.1;
+          }
+        }
+        continue;
+      }
+
       // Heavy-Stunned enemies cannot act
       if (e.stunTimer > 0) {
         e.stunTimer = Math.max(0, e.stunTimer - dt);
@@ -3818,11 +4235,10 @@ export class SanctumArpgEngine {
         e.vz *= damp;
       }
 
-      const dx = this.heroX - e.x;
-      const dz = this.heroZ - e.z;
-      const dist = Math.hypot(dx, dz);
-      const dirX = dx / Math.max(0.001, dist);
-      const dirZ = dz / Math.max(0.001, dist);
+      const tgt = this.getNearestEnemyTarget(e.x, e.z);
+      const dist = tgt.dist;
+      const dirX = tgt.dirX;
+      const dirZ = tgt.dirZ;
 
       // 1) Active Parabolic Infernal Leap (Demonfire Boss)
       if (e.leapTimer > 0) {
@@ -3831,6 +4247,7 @@ export class SanctumArpgEngine {
         e.x = THREE.MathUtils.lerp(e.leapStartX, e.targetX, p);
         e.z = THREE.MathUtils.lerp(e.leapStartZ, e.targetZ, p);
         const arcY = Math.sin(p * Math.PI) * 6.4;
+        e.netArcY = arcY;
         e.mesh.position.set(e.x, arcY, e.z);
         e.mesh.rotation.y = e.yaw;
         if (e.glbAnimator) {
@@ -3841,6 +4258,7 @@ export class SanctumArpgEngine {
           this.spawnParticles(e.x, arcY + 1.0, e.z, 2, 0xff5a1f, 4.5, 1.0);
         }
         if (e.leapTimer <= 0) {
+          e.netArcY = 0;
           e.mesh.position.set(e.x, 0, e.z);
           this.shakeTrauma = Math.min(1, this.shakeTrauma + 0.72);
           this.audio.playHit(true);
@@ -3956,7 +4374,7 @@ export class SanctumArpgEngine {
         if (e.bossDef?.modelType === 'crab' && Math.random() < 0.45) {
           this.spawnParticles(e.x, 0.8, e.z, 4, 0x3ed9ff, 5.2, 1.05);
         }
-        if (dist < e.radius + 1.15) {
+        if (Math.hypot(this.heroX - e.x, this.heroZ - e.z) < e.radius + 1.15) {
           this.damageHero(e.damage * 1.35);
           this.shakeTrauma = Math.min(1, this.shakeTrauma + 0.5);
           this.vfx.spawnShockwave({
@@ -3997,21 +4415,14 @@ export class SanctumArpgEngine {
             this.vfxGroup.remove(e.telegraphMesh);
             e.telegraphMesh = undefined;
           }
-          this.resolveEnemyTelegraphedAttack(e, dirX, dirZ, dist);
+          this.resolveEnemyTelegraphedAttack(
+            e,
+            dirX,
+            dirZ,
+            Math.hypot(this.heroX - e.x, this.heroZ - e.z)
+          );
         }
         continue;
-      }
-
-      // Proximity lazy-loading of rigged GLB Bosses as hero approaches across the 4x Dark Abyss map
-      if (
-        this.mode === 'dark_abyss' &&
-        e.isBoss &&
-        e.bossDef?.modelUrl &&
-        !e.glbAnimator &&
-        !e.glbLoading &&
-        dist < 82
-      ) {
-        this.attachGlbBossModel(e);
       }
 
       // In Dark Abyss 8-Hell dungeon, distant Bosses hold their sanctum altars majestically until approached!
@@ -4138,7 +4549,22 @@ export class SanctumArpgEngine {
           }
         } else if (e.attackCooldown <= 0 && activeAttackTokens < maxAttackTokens) {
           activeAttackTokens++;
-          this.damageHero(e.damage);
+          if (Math.hypot(this.heroX - e.x, this.heroZ - e.z) <= 2.35) {
+            this.damageHero(e.damage);
+          }
+          if (e.syncKey) {
+            this.callbacks.onLocalEnemyAction?.({
+              syncKey: e.syncKey,
+              action: 'melee',
+              x: e.x,
+              z: e.z,
+              dirX,
+              dirZ,
+              targetX: tgt.x,
+              targetZ: tgt.z,
+              damage: e.damage,
+            });
+          }
           e.attackCooldown = 1.25;
         }
       } else if (e.archetype === 'kiter') {
@@ -4179,6 +4605,19 @@ export class SanctumArpgEngine {
             staggerPower: 0,
             colorHex: 0xff5a3d,
           });
+          if (e.syncKey) {
+            this.callbacks.onLocalEnemyAction?.({
+              syncKey: e.syncKey,
+              action: 'ranged',
+              x: e.x,
+              z: e.z,
+              dirX,
+              dirZ,
+              targetX: tgt.x,
+              targetZ: tgt.z,
+              damage: e.damage,
+            });
+          }
           e.attackCooldown = 2.1;
         }
       } else if (e.archetype === 'charger') {
@@ -4292,19 +4731,46 @@ export class SanctumArpgEngine {
     kind: ActiveEnemy['windupKind'],
     duration: number,
     dirX: number,
-    dirZ: number
+    dirZ: number,
+    overrideTargetX?: number,
+    overrideTargetZ?: number,
+    skipNetBroadcast = false
   ) {
+    if (e.telegraphMesh) {
+      this.vfxGroup.remove(e.telegraphMesh);
+      e.telegraphMesh = undefined;
+    }
+    const tgt =
+      overrideTargetX !== undefined && overrideTargetZ !== undefined
+        ? { x: overrideTargetX, z: overrideTargetZ }
+        : this.getNearestEnemyTarget(e.x, e.z);
     e.windupKind = kind;
     e.windupTimer = duration;
     e.windupDuration = duration;
     e.chargeDirX = dirX;
     e.chargeDirZ = dirZ;
-    e.targetX = this.heroX;
-    e.targetZ = this.heroZ;
+    e.targetX = tgt.x;
+    e.targetZ = tgt.z;
     e.yaw = Math.atan2(dirX, dirZ);
 
     if (e.isBoss) {
       this.audio.playBossTelegraph();
+    }
+
+    if (!skipNetBroadcast && this.isCoopAuthoritative() && e.syncKey) {
+      this.callbacks.onLocalEnemyAction?.({
+        syncKey: e.syncKey,
+        action: 'windup',
+        windupKind: kind,
+        duration,
+        x: e.x,
+        z: e.z,
+        dirX,
+        dirZ,
+        targetX: e.targetX,
+        targetZ: e.targetZ,
+        damage: e.damage,
+      });
     }
 
     const accent = e.bossDef?.emissiveColor ?? 0xff3b2f;
@@ -4425,14 +4891,31 @@ export class SanctumArpgEngine {
     e: ActiveEnemy,
     dirX: number,
     dirZ: number,
-    dist: number
+    _dist: number,
+    skipNetBroadcast = false
   ) {
     const kind = e.windupKind;
+    const localDist = Math.hypot(this.heroX - e.x, this.heroZ - e.z);
     const accent = e.bossDef?.emissiveColor ?? 0xff4d2b;
     // Map windup animation cleanly into its dramatic skeletal cast follow-through
     const windupState = this.windupKindToAnimState(kind);
     if (windupState.startsWith('windup_')) {
       e.castAnimState = windupState.replace('windup_', 'cast_') as BossAnimState;
+    }
+
+    if (!skipNetBroadcast && this.isCoopAuthoritative() && e.syncKey) {
+      this.callbacks.onLocalEnemyAction?.({
+        syncKey: e.syncKey,
+        action: 'resolve',
+        windupKind: kind,
+        x: e.x,
+        z: e.z,
+        dirX,
+        dirZ,
+        targetX: e.targetX,
+        targetZ: e.targetZ,
+        damage: e.damage,
+      });
     }
 
     if (kind === 'charge') {
@@ -4474,7 +4957,7 @@ export class SanctumArpgEngine {
       });
       this.shakeTrauma = Math.min(1, this.shakeTrauma + 0.48);
       this.spawnParticles(e.x + dirX * 3, 1.4, e.z + dirZ * 3, 24, accent, 8.4, 1.3);
-      if (dist <= 8.8) {
+      if (localDist <= 8.8) {
         this.damageHero(e.damage * 1.35);
       }
       e.castAnimTimer = 0.55;
@@ -4498,7 +4981,7 @@ export class SanctumArpgEngine {
       });
       this.shakeTrauma = Math.min(1, this.shakeTrauma + 0.55);
       this.spawnParticles(e.x, 1.8, e.z, 30, 0xb84dff, 9.2, 1.4);
-      if (dist <= 7.8) {
+      if (localDist <= 7.8) {
         this.damageHero(e.damage * 1.42);
       }
       e.castAnimTimer = 0.6;
@@ -4562,13 +5045,13 @@ export class SanctumArpgEngine {
       });
       this.shakeTrauma = Math.min(1, this.shakeTrauma + 0.6);
       this.spawnParticles(e.x + dirX * 2.2, 1.2, e.z + dirZ * 2.2, 30, 0xff5a18, 9.0, 1.45);
-      if (dist <= 7.6) this.damageHero(e.damage * 1.45);
+      if (localDist <= 7.6) this.damageHero(e.damage * 1.45);
       e.castAnimTimer = 0.55;
     } else if (kind === 'blood_siphon') {
       // Boss V: Crimson Blood-Siphon Beams + Lifesteal Self-Heal!
       this.vfx.spawnLightningBolt({
         from: new THREE.Vector3(e.x, 3.0, e.z),
-        to: new THREE.Vector3(this.heroX, 1.2, this.heroZ),
+        to: new THREE.Vector3(e.targetX, 1.2, e.targetZ),
         colorHex: 0xff1c3c,
         thickness: 0.22,
         duration: 0.65,
@@ -4581,13 +5064,15 @@ export class SanctumArpgEngine {
         colorB: 0xc24dff,
         duration: 1.2,
       });
-      this.spawnParticles(this.heroX, 1.4, this.heroZ, 20, 0xff1c3c, 6.8, 1.2);
-      if (dist <= 9.6) {
+      this.spawnParticles(e.targetX, 1.4, e.targetZ, 20, 0xff1c3c, 6.8, 1.2);
+      if (localDist <= 9.6) {
         const hitDmg = Math.round(e.damage * 1.28);
         this.damageHero(hitDmg);
         const heal = Math.round(hitDmg * (e.bossDef?.lifestealPct ?? 0.35) * 4.2);
-        e.hp = Math.min(e.maxHp, e.hp + heal);
-        this.emitDamageNumber(e.x, 4.4, e.z, `+${heal} 吸血`, 'heal');
+        if (this.isCoopAuthoritative()) {
+          e.hp = Math.min(e.maxHp, e.hp + heal);
+          this.emitDamageNumber(e.x, 4.4, e.z, `+${heal} 吸血`, 'heal');
+        }
       }
       e.castAnimTimer = 0.6;
     } else if (kind === 'void_tentacle_slam') {
@@ -4615,7 +5100,7 @@ export class SanctumArpgEngine {
         duration: 1.4,
       });
       this.shakeTrauma = Math.min(1, this.shakeTrauma + 0.52);
-      if (dist <= 8.8) this.damageHero(e.damage * 1.36);
+      if (localDist <= 8.8) this.damageHero(e.damage * 1.36);
       e.castAnimTimer = 0.55;
     } else if (kind === 'abyssal_miasma') {
       // Boss V / VII: Cursed Void Mist Hazard + Homing Orbs
@@ -4669,7 +5154,7 @@ export class SanctumArpgEngine {
       });
       this.shakeTrauma = Math.min(1, this.shakeTrauma + 0.6);
       this.spawnParticles(e.x, 1.8, e.z, 34, 0xc24dff, 9.6, 1.45);
-      if (dist <= 8.6) this.damageHero(e.damage * 1.48);
+      if (localDist <= 8.6) this.damageHero(e.damage * 1.48);
       e.castAnimTimer = 0.62;
     } else if (kind === 'sanctuary_slam') {
       // Boss VI: Twin Claw Heavy Slam inside the Glowing Crimson Ring
@@ -4691,7 +5176,7 @@ export class SanctumArpgEngine {
       });
       this.shakeTrauma = Math.min(1, this.shakeTrauma + 0.64);
       this.spawnParticles(e.x, 1.4, e.z, 32, 0xe62e2e, 9.2, 1.45);
-      if (dist <= 8.4) this.damageHero(e.damage * 1.44);
+      if (localDist <= 8.4) this.damageHero(e.damage * 1.44);
       e.castAnimTimer = 0.58;
     } else if (kind === 'arcane_orb_summon') {
       // Boss VI / VII: 8 Violet Arcane Orbs + Summon Sanctuary Skeleton Zealots!
@@ -4714,15 +5199,23 @@ export class SanctumArpgEngine {
           colorHex: 0xb24dff,
         });
       }
-      // Cap total active non-boss guards so summoning never floods performance
-      const nonBossCount = this.enemies.filter((x) => !x.isBoss && x.koTimer === 0).length;
-      if (nonBossCount < 22) {
-        for (const side of [-3.2, 3.2]) {
-          const sx = e.x + side;
-          const sz = e.z + 2.8;
-          if (this.isWalkable(sx, sz)) {
-            this.spawnEnemy('swarmer', sx, sz, false);
-            this.spawnParticles(sx, 1.1, sz, 12, 0xb24dff, 5.5, 1.0);
+      // Host/solo spawns summoned zealots with deterministic syncKeys (replicated via world:sync)
+      if (this.isCoopAuthoritative()) {
+        const nonBossCount = this.enemies.filter((x) => !x.isBoss && x.koTimer === 0).length;
+        if (nonBossCount < 22) {
+          for (const side of [-3.2, 3.2]) {
+            const sx = e.x + side;
+            const sz = e.z + 2.8;
+            if (this.isWalkable(sx, sz)) {
+              this.spawnEnemy(
+                'swarmer',
+                sx,
+                sz,
+                false,
+                `mob:summon:${e.syncKey ?? e.id}:${++this.coopSummonSeq}`
+              );
+              this.spawnParticles(sx, 1.1, sz, 12, 0xb24dff, 5.5, 1.0);
+            }
           }
         }
       }
@@ -4757,7 +5250,7 @@ export class SanctumArpgEngine {
       });
       this.shakeTrauma = Math.min(1, this.shakeTrauma + 0.56);
       const hitSpike = spikePts.some((pt) => Math.hypot(this.heroX - pt.x, this.heroZ - pt.z) <= 2.35);
-      if (hitSpike || dist <= 4.6) this.damageHero(e.damage * 1.36);
+      if (hitSpike || localDist <= 4.6) this.damageHero(e.damage * 1.36);
       e.castAnimTimer = 0.55;
     } else if (kind === 'iron_bastion') {
       // Boss VI: Iron Bastion Golden-Crimson Shield Pulse
@@ -4770,7 +5263,7 @@ export class SanctumArpgEngine {
         duration: 0.52,
       });
       this.spawnParticles(e.x, 1.8, e.z, 24, 0xffb84d, 7.8, 1.2);
-      if (dist <= 6.8) this.damageHero(e.damage * 1.25);
+      if (localDist <= 6.8) this.damageHero(e.damage * 1.25);
       e.castAnimTimer = 0.5;
     } else if (kind === 'magma_eruption') {
       // Demonfire Boss Skill 2: Magma Eruption at telegraphed spot
@@ -4853,7 +5346,7 @@ export class SanctumArpgEngine {
       });
       this.shakeTrauma = Math.min(1, this.shakeTrauma + 0.52);
       this.spawnParticles(e.x, 1.4, e.z, 28, 0xff6924, 9.0, 1.35);
-      if (dist <= 7.4) {
+      if (localDist <= 7.4) {
         this.damageHero(e.damage * 1.38);
       }
       e.castAnimState = 'cast_tail';
@@ -4890,7 +5383,7 @@ export class SanctumArpgEngine {
       this.spawnParticles(e.x + e.chargeDirX * 2.4, 1.2, e.z + e.chargeDirZ * 2.4, 28, 0x4be0ff, 8.4, 1.4);
       // Hit hero if near any erupted spike
       const hitSpike = spikePts.some((pt) => Math.hypot(this.heroX - pt.x, this.heroZ - pt.z) <= 2.35);
-      if (hitSpike || dist <= 4.6) {
+      if (hitSpike || localDist <= 4.6) {
         this.damageHero(e.damage * 1.35);
       }
       e.castAnimState = 'cast_slam';
@@ -4918,7 +5411,7 @@ export class SanctumArpgEngine {
       });
       this.shakeTrauma = Math.min(1, this.shakeTrauma + 0.55);
       this.spawnParticles(e.x, 1.4, e.z, 30, 0x3ed9ff, 9.0, 1.4);
-      if (dist <= 6.8) {
+      if (localDist <= 6.8) {
         this.damageHero(e.damage * 1.4);
       }
       for (let k = 0; k < 10; k++) {
@@ -5005,7 +5498,7 @@ export class SanctumArpgEngine {
         duration: 0.48,
       });
       this.spawnParticles(e.x, 1.0, e.z, 22, accent, 7.8, 1.25);
-      if (dist <= r + 0.6) {
+      if (localDist <= r + 0.6) {
         this.damageHero(e.damage * 1.35);
       }
     } else if (kind === 'volley') {
@@ -5480,6 +5973,7 @@ export class SanctumArpgEngine {
       dungeonWalls: this.mode === 'dungeon' ? this.dungeonWalls : undefined,
       runOutcome: this.runOutcome,
       toastMessage: this.toastMessage,
+      coopPartyScale: this.coopPartyScale,
     });
   }
 
@@ -5620,12 +6114,156 @@ export class SanctumArpgEngine {
     this.spawnParticles(cast.targetX, 1.2, cast.targetZ, 12, colorHex, 6.4, 1.0);
   }
 
+  private isCoopAuthoritative(): boolean {
+    return !this.coopConnected || this.coopIsHost;
+  }
+
+  private getNearestEnemyTarget(ex: number, ez: number): {
+    x: number;
+    z: number;
+    dist: number;
+    dirX: number;
+    dirZ: number;
+    isLocal: boolean;
+  } {
+    let bestX = this.heroX;
+    let bestZ = this.heroZ;
+    let bestDist = this.heroHp > 0 ? Math.hypot(bestX - ex, bestZ - ez) : Infinity;
+    let isLocal = true;
+
+    for (const actor of this.remoteHeroes.values()) {
+      if (!actor.alive || actor.hp <= 0) continue;
+      const d = Math.hypot(actor.x - ex, actor.z - ez);
+      if (d < bestDist) {
+        bestDist = d;
+        bestX = actor.x;
+        bestZ = actor.z;
+        isLocal = false;
+      }
+    }
+
+    if (!Number.isFinite(bestDist)) {
+      bestX = this.heroX;
+      bestZ = this.heroZ;
+      bestDist = Math.hypot(bestX - ex, bestZ - ez);
+      isLocal = true;
+    }
+
+    const safeDist = Math.max(0.001, bestDist);
+    return {
+      x: bestX,
+      z: bestZ,
+      dist: bestDist,
+      dirX: (bestX - ex) / safeDist,
+      dirZ: (bestZ - ez) / safeDist,
+      isLocal,
+    };
+  }
+
+  public setCoopAuthority(connected: boolean, isHost: boolean, partyScale: number) {
+    const safeScale =
+      Number.isFinite(partyScale) && partyScale >= 1 ? Number(partyScale.toFixed(2)) : 1.0;
+    const prevScale = this.coopPartyScale;
+    const wasHost = this.coopIsHost;
+
+    this.coopConnected = connected;
+    this.coopIsHost = connected && isHost;
+    this.coopPartyScale = connected ? safeScale : 1.0;
+
+    if (Math.abs(this.coopPartyScale - prevScale) > 0.001) {
+      this.rescaleAllEnemies(this.coopPartyScale);
+    }
+
+    if (this.coopConnected && this.coopIsHost && (!wasHost || this.coopPartyScale !== prevScale)) {
+      this.coopWorldSyncAccum = 1.0;
+      this.emitHostWorldSync();
+    }
+    this.emitHudSnapshot();
+  }
+
+  private rescaleAllEnemies(scale: number) {
+    const safeScale = Math.max(1, scale || 1);
+    for (const e of this.enemies) {
+      if (e.koTimer > 0) continue;
+      const prevMax = Math.max(1, e.maxHp);
+      const nextMax = Math.max(1, Math.round(e.baseMaxHp * safeScale));
+      const hpRatio = Math.max(0, Math.min(1, e.hp / prevMax));
+      e.maxHp = nextMax;
+      e.hp = Math.max(1, Math.min(nextMax, Math.round(nextMax * hpRatio)));
+      e.damage = Math.max(1, Math.round(e.baseDamage * safeScale));
+    }
+  }
+
+  private emitHostWorldSync() {
+    if (!this.coopConnected || !this.coopIsHost) return;
+    const payload: CoopEnemySyncInput[] = [];
+    for (const e of this.enemies) {
+      if (!e.syncKey) continue;
+      if (e.koTimer > 0) continue;
+      // Keep Dark Abyss packet compact by syncing all Bosses + mobs within 145m of any hero
+      if (this.mode === 'dark_abyss' && !e.isBoss) {
+        let nearAny = Math.hypot(this.heroX - e.x, this.heroZ - e.z) < 145;
+        if (!nearAny) {
+          for (const actor of this.remoteHeroes.values()) {
+            if (Math.hypot(actor.x - e.x, actor.z - e.z) < 145) {
+              nearAny = true;
+              break;
+            }
+          }
+        }
+        if (!nearAny) continue;
+      }
+      const animState: CoopEnemyAnimState =
+        e.stunTimer > 0
+          ? 'stunned'
+          : e.leapTimer > 0
+            ? 'leap'
+            : e.breathTimer > 0
+              ? 'breath'
+              : e.chargeTime > 0
+                ? 'charge'
+                : e.windupTimer > 0
+                  ? 'windup'
+                  : e.castAnimTimer > 0
+                    ? 'cast'
+                    : Math.abs(e.vx) > 0.2 || Math.abs(e.vz) > 0.2
+                      ? 'walk'
+                      : 'idle';
+
+      payload.push({
+        syncKey: e.syncKey,
+        x: Number(e.x.toFixed(2)),
+        z: Number(e.z.toFixed(2)),
+        yaw: Number(e.yaw.toFixed(3)),
+        arcY: Number((e.netArcY || 0).toFixed(2)),
+        hp: Math.round(e.hp),
+        maxHp: Math.round(e.maxHp),
+        baseMaxHp: Math.round(e.baseMaxHp),
+        killed: e.hp <= 0 || e.koTimer > 0,
+        isBoss: e.isBoss,
+        isElite: e.isElite,
+        archetype: e.archetype,
+        bossId: e.bossDef?.id,
+        abyssZoneOrder: e.abyssZoneOrder,
+        animState,
+        stunned: e.stunTimer > 0,
+      });
+    }
+    this.callbacks.onLocalWorldSync?.({
+      stageKills: this.stageKills,
+      bossSpawned: this.bossSpawned,
+      entities: payload,
+    });
+  }
+
   public applyRemoteEntityHp(update: CoopDamageBroadcast) {
     const target = this.enemies.find((e) => e.syncKey === update.syncKey && e.koTimer === 0);
     if (!target) return;
 
     const prevHp = target.hp;
-    target.hp = Math.min(target.hp, update.hp);
+    if (update.baseMaxHp > 0) target.baseMaxHp = update.baseMaxHp;
+    if (update.maxHp > 0) target.maxHp = update.maxHp;
+    target.hp = Math.min(target.maxHp, update.hp);
     target.hitFlashTimer = 0.08;
 
     // Show teammate's hit VFX when another player dealt the blow
@@ -5645,10 +6283,61 @@ export class SanctumArpgEngine {
     }
   }
 
-  public applyInitialEntitiesSync(entities: CoopEntityState[]) {
+  public applyInitialEntitiesSync(
+    entities: CoopEntityState[],
+    stageKills?: number,
+    bossSpawned?: boolean,
+    partyScale?: number
+  ) {
+    if (typeof partyScale === 'number' && partyScale >= 1) {
+      this.setCoopAuthority(this.coopConnected, this.coopIsHost, partyScale);
+    }
+    this.reconcileRemoteWorldState(entities, stageKills, bossSpawned, true);
+    this.emitHudSnapshot();
+  }
+
+  public applyWorldStateSync(
+    entities: CoopEntityState[],
+    stageKills?: number,
+    bossSpawned?: boolean,
+    partyScale?: number
+  ) {
+    if (this.isCoopAuthoritative()) return;
+    if (typeof partyScale === 'number' && partyScale >= 1 && Math.abs(partyScale - this.coopPartyScale) > 0.001) {
+      this.setCoopAuthority(this.coopConnected, false, partyScale);
+    }
+    this.reconcileRemoteWorldState(entities, stageKills, bossSpawned, false);
+  }
+
+  private reconcileRemoteWorldState(
+    entities: CoopEntityState[],
+    stageKills?: number,
+    bossSpawned?: boolean,
+    snapImmediate = false
+  ) {
+    if (typeof stageKills === 'number' && stageKills > this.stageKills && this.mode !== 'dark_abyss') {
+      this.stageKills = stageKills;
+    }
+    if (bossSpawned && !this.bossSpawned && this.mode !== 'dark_abyss') {
+      const bossEnt = entities.find((ent) => ent.isBoss && !ent.killed);
+      if (bossEnt?.bossId) {
+        this.spawnStageBoss(bossEnt.bossId, bossEnt.x, bossEnt.z);
+      }
+    }
+
     for (const ent of entities) {
-      const target = this.enemies.find((e) => e.syncKey === ent.syncKey && e.koTimer === 0);
-      if (!target) continue;
+      let target = this.enemies.find((e) => e.syncKey === ent.syncKey && e.koTimer === 0);
+      if (!target) {
+        if (ent.killed || ent.hp <= 0) {
+          if (ent.isBoss && ent.abyssZoneOrder) {
+            this.abyssDefeatedOrders.add(ent.abyssZoneOrder);
+          }
+          continue;
+        }
+        target = this.spawnMissingSyncedEntity(ent);
+        if (!target) continue;
+      }
+
       if (ent.killed || ent.hp <= 0) {
         target.hp = 0;
         target.koTimer = 0.01;
@@ -5656,11 +6345,150 @@ export class SanctumArpgEngine {
         if (target.isBoss && target.abyssZoneOrder) {
           this.abyssDefeatedOrders.add(target.abyssZoneOrder);
         }
+        continue;
+      }
+
+      if (ent.baseMaxHp > 0) target.baseMaxHp = ent.baseMaxHp;
+      if (ent.maxHp > 0) target.maxHp = ent.maxHp;
+      target.hp = Math.min(target.maxHp, ent.hp);
+
+      if (typeof ent.x === 'number' && Number.isFinite(ent.x)) {
+        target.netTargetX = ent.x;
+        if (snapImmediate) {
+          target.x = ent.x;
+          target.mesh.position.x = ent.x;
+        }
+      }
+      if (typeof ent.z === 'number' && Number.isFinite(ent.z)) {
+        target.netTargetZ = ent.z;
+        if (snapImmediate) {
+          target.z = ent.z;
+          target.mesh.position.z = ent.z;
+        }
+      }
+      if (typeof ent.yaw === 'number' && Number.isFinite(ent.yaw)) {
+        target.netTargetYaw = ent.yaw;
+        if (snapImmediate) {
+          target.yaw = ent.yaw;
+          target.mesh.rotation.y = ent.yaw;
+        }
+      }
+      if (typeof ent.arcY === 'number' && Number.isFinite(ent.arcY)) {
+        target.netArcY = ent.arcY;
+      }
+      if (ent.animState) {
+        target.netAnimState = ent.animState;
+      }
+      if (ent.stunned) {
+        target.stunTimer = Math.max(target.stunTimer, 0.2);
       } else {
-        target.hp = Math.min(target.maxHp, ent.hp);
+        target.stunTimer = 0;
       }
     }
-    this.emitHudSnapshot();
+  }
+
+  private spawnMissingSyncedEntity(ent: CoopEntityState): ActiveEnemy | undefined {
+    const sx = typeof ent.x === 'number' && Number.isFinite(ent.x) ? ent.x : 0;
+    const sz = typeof ent.z === 'number' && Number.isFinite(ent.z) ? ent.z : 0;
+    if (ent.isBoss) {
+      const abyssZone = ent.abyssZoneOrder
+        ? DARK_ABYSS_ZONES.find((z) => z.order === ent.abyssZoneOrder)
+        : DARK_ABYSS_ZONES.find((z) => z.boss.id === ent.bossId || `boss:${z.boss.id}` === ent.syncKey);
+      if (abyssZone) {
+        this.spawnBossEntity(abyssZone.boss, sx, sz, abyssZone.order, false, ent.syncKey);
+      } else {
+        const pinnacle = PINNACLE_BOSSES.find(
+          (b) => b.id === ent.bossId || `boss:${b.id}` === ent.syncKey
+        );
+        const actBoss = ACTS.map((a) => a.boss).find(
+          (b) => b.id === ent.bossId || `boss:${b.id}` === ent.syncKey
+        );
+        const found = pinnacle ?? actBoss;
+        if (found) {
+          this.spawnStageBoss(found.id, sx, sz);
+        }
+      }
+    } else {
+      this.spawnEnemy(
+        ent.archetype ?? 'swarmer',
+        sx,
+        sz,
+        Boolean(ent.isElite),
+        ent.syncKey
+      );
+    }
+    return this.enemies.find((e) => e.syncKey === ent.syncKey && e.koTimer === 0);
+  }
+
+  public applyRemoteEnemyAction(payload: CoopEnemyActionPayload) {
+    if (this.isCoopAuthoritative()) return;
+
+    if (payload.action === 'stage_boss' && payload.bossId) {
+      this.spawnStageBoss(payload.bossId, payload.x, payload.z);
+      return;
+    }
+
+    const target = this.enemies.find((e) => e.syncKey === payload.syncKey && e.koTimer === 0);
+    if (!target) return;
+
+    target.x = payload.x;
+    target.z = payload.z;
+    target.netTargetX = payload.x;
+    target.netTargetZ = payload.z;
+    target.targetX = payload.targetX;
+    target.targetZ = payload.targetZ;
+    target.chargeDirX = payload.dirX;
+    target.chargeDirZ = payload.dirZ;
+    target.yaw = Math.atan2(payload.dirX, payload.dirZ);
+    target.netTargetYaw = target.yaw;
+    target.mesh.position.set(target.x, target.netArcY || 0, target.z);
+    target.mesh.rotation.y = target.yaw;
+
+    if (payload.action === 'windup' && payload.windupKind) {
+      this.startEnemyWindup(
+        target,
+        payload.windupKind as ActiveEnemy['windupKind'],
+        payload.duration ?? 0.65,
+        payload.dirX,
+        payload.dirZ,
+        payload.targetX,
+        payload.targetZ,
+        true
+      );
+    } else if (payload.action === 'resolve') {
+      if (target.telegraphMesh) {
+        this.vfxGroup.remove(target.telegraphMesh);
+        target.telegraphMesh = undefined;
+      }
+      if (payload.windupKind) {
+        target.windupKind = payload.windupKind as ActiveEnemy['windupKind'];
+      }
+      target.windupTimer = 0;
+      const localDist = Math.hypot(this.heroX - target.x, this.heroZ - target.z);
+      this.resolveEnemyTelegraphedAttack(target, payload.dirX, payload.dirZ, localDist, true);
+    } else if (payload.action === 'ranged') {
+      this.spawnProjectile({
+        x: target.x + payload.dirX * 0.7,
+        z: target.z + payload.dirZ * 0.7,
+        vx: payload.dirX * 12.5,
+        vz: payload.dirZ * 12.5,
+        fromPlayer: false,
+        damage: payload.damage || target.damage,
+        isCrit: false,
+        radius: 0.36,
+        life: 1.9,
+        pierce: false,
+        aoeOnHit: 0,
+        ailments: [],
+        staggerPower: 0,
+        colorHex: 0xff5a3d,
+      });
+    } else if (payload.action === 'melee') {
+      const localDist = Math.hypot(this.heroX - target.x, this.heroZ - target.z);
+      if (localDist <= 2.65) {
+        this.damageHero(payload.damage || target.damage);
+      }
+    }
   }
 
   private createRemoteHero(p: CoopPlayerState) {
@@ -5726,6 +6554,23 @@ export class SanctumArpgEngine {
     };
     this.drawRemoteNameplate(actor);
     this.remoteHeroes.set(p.id, actor);
+
+    if (p.classId === 'barbarian') {
+      instantiateBarbarianHero()
+        .then((anim) => {
+          if (this.disposed || this.remoteHeroes.get(p.id) !== actor) {
+            anim.dispose();
+            return;
+          }
+          actor.rig.body.visible = false;
+          actor.rig.root.add(anim.root);
+          actor.glbAnimator = anim;
+          anim.update(0.001);
+        })
+        .catch(() => {
+          // Keep procedural fallback rig if remote GLB fails to load
+        });
+    }
   }
 
   private drawRemoteNameplate(actor: RemoteHeroActor) {
@@ -5764,6 +6609,10 @@ export class SanctumArpgEngine {
   private removeRemoteHero(id: string) {
     const actor = this.remoteHeroes.get(id);
     if (!actor) return;
+    if (actor.glbAnimator) {
+      actor.glbAnimator.dispose();
+      actor.glbAnimator = undefined;
+    }
     this.remoteGroup.remove(actor.rig.root);
     actor.labelTex.dispose();
     (actor.labelSprite.material as THREE.SpriteMaterial).dispose();
@@ -5795,16 +6644,36 @@ export class SanctumArpgEngine {
       actor.rig.root.rotation.y = actor.yaw;
 
       const isMoving = dist > 0.08 || actor.anim === 'run' || actor.anim === 'dodge';
-      if (isMoving) {
-        actor.walkPhase += dt * (actor.anim === 'dodge' ? 16 : 10);
+      if (actor.glbAnimator) {
+        if (actor.anim === 'dodge' && actor.lastGlbAnim !== 'dodge') {
+          const rollDur = actor.glbAnimator.getClipDuration('roll');
+          actor.glbAnimator.triggerAction('roll', {
+            timeScale: rollDur / DODGE_DURATION,
+            fadeIn: 0.05,
+            forceRestart: true,
+          });
+        } else if (actor.anim === 'attack' && actor.lastGlbAnim !== 'attack') {
+          actor.glbAnimator.triggerAction('slash', {
+            timeScale: 1.7,
+            fadeIn: 0.06,
+            forceRestart: true,
+          });
+        }
+        actor.lastGlbAnim = actor.anim;
+        actor.glbAnimator.setLocomotion(isMoving && actor.anim !== 'dodge', 1.05);
+        actor.glbAnimator.update(dt);
+      } else {
+        if (isMoving) {
+          actor.walkPhase += dt * (actor.anim === 'dodge' ? 16 : 10);
+        }
+        const swing = isMoving ? Math.sin(actor.walkPhase) * 0.52 : 0;
+        actor.rig.leftLeg.rotation.x = swing;
+        actor.rig.rightLeg.rotation.x = -swing;
+        actor.rig.leftArm.rotation.x = -swing * 0.7;
+        actor.rig.rightArm.rotation.x =
+          actor.anim === 'attack' ? -1.15 + Math.sin(this.runTimeSec * 22) * 0.45 : swing * 0.7;
+        actor.rig.body.position.y = Math.abs(Math.sin(actor.walkPhase)) * (isMoving ? 0.09 : 0.015);
       }
-      const swing = isMoving ? Math.sin(actor.walkPhase) * 0.52 : 0;
-      actor.rig.leftLeg.rotation.x = swing;
-      actor.rig.rightLeg.rotation.x = -swing;
-      actor.rig.leftArm.rotation.x = -swing * 0.7;
-      actor.rig.rightArm.rotation.x =
-        actor.anim === 'attack' ? -1.15 + Math.sin(this.runTimeSec * 22) * 0.45 : swing * 0.7;
-      actor.rig.body.position.y = Math.abs(Math.sin(actor.walkPhase)) * (isMoving ? 0.09 : 0.015);
       actor.ring.rotation.z = this.runTimeSec * 1.1;
     }
   }
@@ -5814,6 +6683,10 @@ export class SanctumArpgEngine {
     cancelAnimationFrame(this.frameId);
     clearTimeout(this.frameId);
     this.cleanupListeners();
+    if (this.heroGlbAnimator) {
+      this.heroGlbAnimator.dispose();
+      this.heroGlbAnimator = null;
+    }
     for (const id of Array.from(this.remoteHeroes.keys())) {
       this.removeRemoteHero(id);
     }

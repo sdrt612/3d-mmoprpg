@@ -30,7 +30,7 @@ import {
   SKILLS,
 } from './data';
 import { CoopRoomManager } from './coopRooms';
-import { MAX_PLAYERS_PER_ROOM } from './coopProtocol';
+import { getPartyScalingMultiplier, MAX_PLAYERS_PER_ROOM } from './coopProtocol';
 import {
   DARK_ABYSS_BRIDGES,
   DARK_ABYSS_LANDMARKS,
@@ -310,6 +310,28 @@ test('all 6 rigged boss GLB assets contain valid glTF 2.0 skins with JOINTS_0 an
   }
 });
 
+test('playable Barbarian hero GLB contains valid glTF 2.0 21-bone skin and all 7 embedded animations', () => {
+  const filePath = path.join(process.cwd(), 'public/models/barbarian_hero.glb');
+  assert.ok(fs.existsSync(filePath), `Missing Barbarian hero GLB file: ${filePath}`);
+  const buf = fs.readFileSync(filePath);
+  assert.equal(buf.readUInt32LE(0), 0x46546c67, 'Invalid glTF magic header');
+  assert.equal(buf.readUInt32LE(4), 2, 'Expected glTF 2.0 version');
+  const jsonChunkLen = buf.readUInt32LE(12);
+  assert.equal(buf.readUInt32LE(16), 0x4e4f534a, 'First chunk must be JSON');
+  const gltf = JSON.parse(buf.subarray(20, 20 + jsonChunkLen).toString('utf8'));
+
+  assert.ok(Array.isArray(gltf.skins) && gltf.skins.length >= 1, 'Barbarian hero must have a skin');
+  assert.equal(gltf.skins[0].joints.length, 21, 'Expected 21 humanoid bones on Barbarian hero');
+  const prim = gltf.meshes?.[0]?.primitives?.[0];
+  assert.ok(prim?.attributes?.JOINTS_0 !== undefined, 'Barbarian hero missing JOINTS_0');
+  assert.ok(prim?.attributes?.WEIGHTS_0 !== undefined, 'Barbarian hero missing WEIGHTS_0');
+
+  const animNames = new Set((gltf.animations ?? []).map((a: { name?: string }) => a.name));
+  for (const required of ['idle', 'slash', 'jump', 'roll', 'hit', 'charge', 'heavy_attack']) {
+    assert.ok(animNames.has(required), `Barbarian hero GLB missing animation clip: ${required}`);
+  }
+});
+
 test('Dark Abyss 8-Hell dungeon defines all 8 Bosses, 6 rigged GLB bosses, doubled arenas, and 4x map span', () => {
   assert.equal(DARK_ABYSS_ZONES.length, 8);
   assert.ok(
@@ -530,6 +552,160 @@ test('CoopRoomManager enforces strict 4-player room cap, host failover, shared B
   const chat = mgr.sendChat('p2', '集火终焉混沌之龙！');
   assert.ok(chat);
   assert.equal(chat.message.text, '集火终焉混沌之龙！');
+});
+
+test('CoopRoomManager scales monster/boss HP dynamically (2p=1.5x, 3p=2x, 4p=3x) and syncs host world entities & actions', () => {
+  assert.equal(getPartyScalingMultiplier(1), 1.0);
+  assert.equal(getPartyScalingMultiplier(2), 1.5);
+  assert.equal(getPartyScalingMultiplier(3), 2.0);
+  assert.equal(getPartyScalingMultiplier(4), 3.0);
+  assert.equal(getPartyScalingMultiplier(6), 3.0);
+
+  const mgr = new CoopRoomManager();
+  const baseScene = {
+    mode: 'dark_abyss' as const,
+    actIndex: 0,
+    dungeonTier: 1,
+    abyssZoneOrder: 1,
+    pinnacleBossId: 'boss_demonfire',
+  };
+
+  const joinHelper = (id: string, x: number) =>
+    mgr.joinRoom({
+      playerId: id,
+      roomId: 'SCALE4',
+      playerName: id,
+      classId: 'barbarian',
+      level: 8,
+      hp: 400,
+      maxHp: 400,
+      x,
+      z: 168,
+      yaw: 0,
+      zoneName: '黑暗深渊 · I 机械古城',
+      scene: baseScene,
+    });
+
+  // 1 player (host) joins and publishes Boss at 50% HP (18000 / 36000)
+  const j1 = joinHelper('h1', 190);
+  assert.equal(j1.ok, true);
+  if (j1.ok) assert.equal(j1.room.partyScale, 1.0);
+
+  const initSync = mgr.syncWorldEntities('h1', {
+    stageKills: 0,
+    bossSpawned: true,
+    entities: [
+      {
+        syncKey: 'boss:abyss_boss_1_chaos_dragon',
+        x: 185,
+        z: 160,
+        yaw: 1.2,
+        arcY: 0,
+        hp: 18000,
+        maxHp: 36000,
+        baseMaxHp: 36000,
+        killed: false,
+        isBoss: true,
+        isElite: true,
+        bossId: 'abyss_boss_1_chaos_dragon',
+        abyssZoneOrder: 1,
+        animState: 'walk',
+        stunned: false,
+      },
+      {
+        syncKey: 'guard:1:0',
+        x: 188,
+        z: 162,
+        yaw: 0.4,
+        hp: 980,
+        maxHp: 980,
+        baseMaxHp: 980,
+        killed: false,
+        isBoss: false,
+        isElite: true,
+        archetype: 'charger',
+        animState: 'idle',
+        stunned: false,
+      },
+    ],
+  });
+  assert.ok(initSync);
+  assert.equal(initSync.entities.length, 2);
+
+  // Non-host cannot overwrite world:sync or relay enemy:action
+  const j2 = joinHelper('c2', 194);
+  assert.equal(j2.ok, true);
+  if (j2.ok) {
+    assert.equal(j2.room.partyScale, 1.5);
+    const boss2 = j2.room.entities.get('boss:abyss_boss_1_chaos_dragon');
+    assert.equal(boss2?.maxHp, 54000);
+    assert.equal(boss2?.hp, 27000); // 50% HP preserved cleanly
+  }
+  assert.equal(
+    mgr.syncWorldEntities('c2', { entities: [] }),
+    null
+  );
+  assert.equal(
+    mgr.recordEnemyAction('c2', {
+      syncKey: 'boss:abyss_boss_1_chaos_dragon',
+      action: 'windup',
+      windupKind: 'chaos_breath',
+      duration: 0.72,
+      x: 185,
+      z: 160,
+      dirX: 0,
+      dirZ: 1,
+      targetX: 190,
+      targetZ: 168,
+      damage: 100,
+    }),
+    null
+  );
+
+  // 3rd player -> 2.0x scaling (Boss maxHp = 72000, hp = 36000)
+  const j3 = joinHelper('c3', 196);
+  assert.equal(j3.ok, true);
+  if (j3.ok) {
+    assert.equal(j3.room.partyScale, 2.0);
+    const boss3 = j3.room.entities.get('boss:abyss_boss_1_chaos_dragon');
+    assert.equal(boss3?.maxHp, 72000);
+    assert.equal(boss3?.hp, 36000);
+  }
+
+  // 4th player -> 3.0x scaling (Boss maxHp = 108000, hp = 54000)
+  const j4 = joinHelper('c4', 198);
+  assert.equal(j4.ok, true);
+  if (j4.ok) {
+    assert.equal(j4.room.partyScale, 3.0);
+    const boss4 = j4.room.entities.get('boss:abyss_boss_1_chaos_dragon');
+    assert.equal(boss4?.maxHp, 108000);
+    assert.equal(boss4?.hp, 54000);
+  }
+
+  // Host relays enemy:action cleanly
+  const actRelay = mgr.recordEnemyAction('h1', {
+    syncKey: 'boss:abyss_boss_1_chaos_dragon',
+    action: 'windup',
+    windupKind: 'chaos_breath',
+    duration: 0.72,
+    x: 185,
+    z: 160,
+    dirX: 0,
+    dirZ: 1,
+    targetX: 194,
+    targetZ: 168,
+    damage: 342,
+  });
+  assert.ok(actRelay);
+  assert.equal(actRelay.payload.windupKind, 'chaos_breath');
+
+  // Player leaves (4 -> 3): scales back down to 2.0x while preserving 50% HP
+  const left = mgr.leaveRoom('c4');
+  assert.ok(left);
+  assert.equal(left.partyScale, 2.0);
+  const bossAfterLeave = left.entities.find((e) => e.syncKey === 'boss:abyss_boss_1_chaos_dragon');
+  assert.equal(bossAfterLeave?.maxHp, 72000);
+  assert.equal(bossAfterLeave?.hp, 36000);
 });
 
 

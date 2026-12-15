@@ -92,6 +92,8 @@ app.prepare().then(() => {
           type: 'player:left',
           playerId: pid,
           hostId: left.hostId,
+          partyScale: left.partyScale,
+          entities: left.entities,
         });
         if (left.leaveChat) {
           broadcastToRoom(left.roomId, {
@@ -137,21 +139,30 @@ app.prepare().then(() => {
           return;
         }
 
+        const allEntities = Array.from(res.room.entities.values());
         sendMsg(ws, {
           type: 'room:init',
           roomId: res.room.roomId,
           selfId: playerId,
           hostId: res.room.hostId,
           maxPlayers: MAX_PLAYERS_PER_ROOM,
+          partyScale: res.room.partyScale,
+          stageKills: res.room.stageKills,
+          bossSpawned: res.room.bossSpawned,
           scene: { ...res.room.scene },
           players: Array.from(res.room.players.values()),
-          entities: Array.from(res.room.entities.values()),
+          entities: allEntities,
           chat: res.room.chat.slice(),
         });
 
         broadcastToRoom(
           res.room.roomId,
-          { type: 'player:joined', player: res.player },
+          {
+            type: 'player:joined',
+            player: res.player,
+            partyScale: res.room.partyScale,
+            entities: allEntities,
+          },
           playerId
         );
         broadcastToRoom(
@@ -186,6 +197,37 @@ app.prepare().then(() => {
             playerId
           );
         }
+      } else if (msg.type === 'world:sync') {
+        const syncRes = roomManager.syncWorldEntities(playerId, {
+          stageKills: msg.stageKills,
+          bossSpawned: msg.bossSpawned,
+          entities: msg.entities,
+        });
+        if (syncRes) {
+          broadcastToRoom(
+            syncRes.roomId,
+            {
+              type: 'world:state',
+              partyScale: syncRes.partyScale,
+              stageKills: syncRes.stageKills,
+              bossSpawned: syncRes.bossSpawned,
+              entities: syncRes.entities,
+            },
+            playerId
+          );
+        }
+      } else if (msg.type === 'enemy:action') {
+        const actRes = roomManager.recordEnemyAction(playerId, msg.payload);
+        if (actRes) {
+          broadcastToRoom(
+            actRes.roomId,
+            {
+              type: 'enemy:action',
+              payload: actRes.payload,
+            },
+            playerId
+          );
+        }
       } else if (msg.type === 'combat:damage') {
         const dmgRes = roomManager.applyEntityDamage(playerId, msg);
         if (dmgRes) {
@@ -209,6 +251,7 @@ app.prepare().then(() => {
               type: 'scene:changed',
               scene: ch.scene,
               byPlayerName: ch.byPlayerName,
+              partyScale: ch.partyScale,
             },
             playerId
           );
@@ -232,6 +275,8 @@ app.prepare().then(() => {
             type: 'player:left',
             playerId,
             hostId: left.hostId,
+            partyScale: left.partyScale,
+            entities: left.entities,
           });
           if (left.leaveChat) {
             broadcastToRoom(left.roomId, {

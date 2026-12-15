@@ -4,13 +4,15 @@ import type {
   ClientToServerMsg,
   CoopChatMessage,
   CoopDamageBroadcast,
+  CoopEnemyActionPayload,
+  CoopEnemySyncInput,
   CoopEntityState,
   CoopPlayerState,
   CoopSceneState,
   CoopSkillCastPayload,
   ServerToClientMsg,
 } from './coopProtocol';
-import { MAX_PLAYERS_PER_ROOM } from './coopProtocol';
+import { getPartyScalingMultiplier, MAX_PLAYERS_PER_ROOM } from './coopProtocol';
 import type { ClassId } from './types';
 
 export interface CoopRoomSnapshot {
@@ -20,6 +22,7 @@ export interface CoopRoomSnapshot {
   selfId: string | null;
   hostId: string | null;
   maxPlayers: number;
+  partyScale: number;
   scene: CoopSceneState | null;
   players: CoopPlayerState[];
   chat: CoopChatMessage[];
@@ -28,10 +31,27 @@ export interface CoopRoomSnapshot {
 
 export interface CoopClientCallbacks {
   onSnapshot: (snap: CoopRoomSnapshot) => void;
-  onPlayersChanged: (players: CoopPlayerState[], selfId: string | null) => void;
+  onPlayersChanged: (
+    players: CoopPlayerState[],
+    selfId: string | null,
+    hostId: string | null,
+    partyScale: number
+  ) => void;
   onRemoteSkillCast: (cast: CoopSkillCastPayload) => void;
   onEntityHpSync: (update: CoopDamageBroadcast) => void;
-  onInitialEntitiesSync: (entities: CoopEntityState[]) => void;
+  onInitialEntitiesSync: (
+    entities: CoopEntityState[],
+    stageKills: number,
+    bossSpawned: boolean,
+    partyScale: number
+  ) => void;
+  onWorldStateSync: (
+    entities: CoopEntityState[],
+    stageKills: number,
+    bossSpawned: boolean,
+    partyScale: number
+  ) => void;
+  onEnemyAction: (payload: CoopEnemyActionPayload) => void;
   onSceneChanged: (scene: CoopSceneState, byPlayerName: string) => void;
   onToast: (msg: string) => void;
 }
@@ -46,6 +66,7 @@ export class CoopClient {
     selfId: null,
     hostId: null,
     maxPlayers: MAX_PLAYERS_PER_ROOM,
+    partyScale: 1.0,
     scene: null,
     players: [],
     chat: [],
@@ -66,6 +87,10 @@ export class CoopClient {
 
   public isConnected(): boolean {
     return this.state.connected && Boolean(this.state.roomId);
+  }
+
+  public isHost(): boolean {
+    return this.isConnected() && Boolean(this.state.selfId) && this.state.selfId === this.state.hostId;
   }
 
   public joinRoom(payload: Omit<Extract<ClientToServerMsg, { type: 'room:join' }>, 'type'>): void {
@@ -110,12 +135,13 @@ export class CoopClient {
       selfId: null,
       hostId: null,
       maxPlayers: MAX_PLAYERS_PER_ROOM,
+      partyScale: 1.0,
       scene: null,
       players: [],
       chat: [],
       error: null,
     };
-    this.callbacks.onPlayersChanged([], null);
+    this.callbacks.onPlayersChanged([], null, null, 1.0);
     this.emitSnapshot();
   }
 
@@ -148,6 +174,20 @@ export class CoopClient {
   ): void {
     if (!this.isConnected()) return;
     this.sendRaw({ type: 'combat:damage', ...payload });
+  }
+
+  public sendWorldSync(payload: {
+    stageKills: number;
+    bossSpawned: boolean;
+    entities: CoopEnemySyncInput[];
+  }): void {
+    if (!this.isHost()) return;
+    this.sendRaw({ type: 'world:sync', ...payload });
+  }
+
+  public sendEnemyAction(payload: CoopEnemyActionPayload): void {
+    if (!this.isHost()) return;
+    this.sendRaw({ type: 'enemy:action', payload });
   }
 
   public sendSceneChange(scene: CoopSceneState): void {
@@ -217,7 +257,7 @@ export class CoopClient {
       if (this.ws !== ws) return;
       this.ws = null;
       if (this.manualDisconnect || !this.desiredJoin) {
-        this.state = { ...this.state, connected: false, reconnecting: false };
+        this.state = { ...this.state, connected: false, reconnecting: false, partyScale: 1.0 };
         this.emitSnapshot();
         return;
       }
@@ -234,6 +274,10 @@ export class CoopClient {
   private handleMessage(msg: ServerToClientMsg): void {
     switch (msg.type) {
       case 'room:init': {
+        const partyScale =
+          typeof msg.partyScale === 'number'
+            ? msg.partyScale
+            : getPartyScalingMultiplier(msg.players.length);
         this.state = {
           connected: true,
           reconnecting: false,
@@ -241,21 +285,26 @@ export class CoopClient {
           selfId: msg.selfId,
           hostId: msg.hostId,
           maxPlayers: msg.maxPlayers,
+          partyScale,
           scene: msg.scene,
           players: msg.players,
           chat: msg.chat,
           error: null,
         };
         this.emitSnapshot();
-        this.callbacks.onPlayersChanged(msg.players, msg.selfId);
+        this.callbacks.onPlayersChanged(msg.players, msg.selfId, msg.hostId, partyScale);
         if (msg.players.length > 1 && msg.hostId !== msg.selfId) {
           this.callbacks.onSceneChanged(msg.scene, '房主');
         }
-        if (msg.entities.length > 0) {
-          this.callbacks.onInitialEntitiesSync(msg.entities);
-        }
+        this.callbacks.onInitialEntitiesSync(
+          msg.entities,
+          msg.stageKills ?? 0,
+          Boolean(msg.bossSpawned),
+          partyScale
+        );
+        const scaleNote = partyScale > 1 ? ` · 怪物血攻 ×${partyScale.toFixed(1)}` : '';
         this.callbacks.onToast(
-          `已加入联机房间「${msg.roomId}」（${msg.players.length}/${msg.maxPlayers} 人在线）`
+          `已加入联机房间「${msg.roomId}」（${msg.players.length}/${msg.maxPlayers} 人在线${scaleNote}）`
         );
         break;
       }
@@ -264,7 +313,7 @@ export class CoopClient {
         if (msg.code === 'ROOM_FULL') {
           this.desiredJoin = null;
           this.manualDisconnect = true;
-          this.state = { ...this.state, connected: false, reconnecting: false };
+          this.state = { ...this.state, connected: false, reconnecting: false, partyScale: 1.0 };
         }
         this.emitSnapshot();
         this.callbacks.onToast(msg.message);
@@ -275,10 +324,19 @@ export class CoopClient {
           ...this.state.players.filter((p) => p.id !== msg.player.id),
           msg.player,
         ];
-        this.state = { ...this.state, players };
+        const partyScale =
+          typeof msg.partyScale === 'number'
+            ? msg.partyScale
+            : getPartyScalingMultiplier(players.length);
+        this.state = { ...this.state, players, partyScale };
         this.emitSnapshot();
-        this.callbacks.onPlayersChanged(players, this.state.selfId);
-        this.callbacks.onToast(`${msg.player.name} 加入了战场（${players.length}/${this.state.maxPlayers}）`);
+        this.callbacks.onPlayersChanged(players, this.state.selfId, this.state.hostId, partyScale);
+        if (msg.entities && msg.entities.length > 0 && !this.isHost()) {
+          this.callbacks.onWorldStateSync(msg.entities, 0, false, partyScale);
+        }
+        this.callbacks.onToast(
+          `${msg.player.name} 加入了战场（${players.length}/${this.state.maxPlayers} · 怪物血攻 ×${partyScale.toFixed(1)}）`
+        );
         break;
       }
       case 'player:updated': {
@@ -293,16 +351,25 @@ export class CoopClient {
         if (!found) players.push(msg.player);
         this.state = { ...this.state, players };
         this.emitSnapshot();
-        this.callbacks.onPlayersChanged(players, this.state.selfId);
+        this.callbacks.onPlayersChanged(
+          players,
+          this.state.selfId,
+          this.state.hostId,
+          this.state.partyScale
+        );
         break;
       }
       case 'player:left': {
         const players = this.state.players
           .filter((p) => p.id !== msg.playerId)
           .map((p) => ({ ...p, isHost: p.id === msg.hostId }));
-        this.state = { ...this.state, hostId: msg.hostId, players };
+        const partyScale =
+          typeof msg.partyScale === 'number'
+            ? msg.partyScale
+            : getPartyScalingMultiplier(players.length);
+        this.state = { ...this.state, hostId: msg.hostId, players, partyScale };
         this.emitSnapshot();
-        this.callbacks.onPlayersChanged(players, this.state.selfId);
+        this.callbacks.onPlayersChanged(players, this.state.selfId, msg.hostId, partyScale);
         break;
       }
       case 'player:skill': {
@@ -313,8 +380,29 @@ export class CoopClient {
         this.callbacks.onEntityHpSync(msg.update);
         break;
       }
+      case 'world:state': {
+        const partyScale =
+          typeof msg.partyScale === 'number' ? msg.partyScale : this.state.partyScale;
+        if (partyScale !== this.state.partyScale) {
+          this.state = { ...this.state, partyScale };
+          this.emitSnapshot();
+        }
+        this.callbacks.onWorldStateSync(
+          msg.entities,
+          msg.stageKills ?? 0,
+          Boolean(msg.bossSpawned),
+          partyScale
+        );
+        break;
+      }
+      case 'enemy:action': {
+        this.callbacks.onEnemyAction(msg.payload);
+        break;
+      }
       case 'scene:changed': {
-        this.state = { ...this.state, scene: msg.scene };
+        const partyScale =
+          typeof msg.partyScale === 'number' ? msg.partyScale : this.state.partyScale;
+        this.state = { ...this.state, scene: msg.scene, partyScale };
         this.emitSnapshot();
         this.callbacks.onSceneChanged(msg.scene, msg.byPlayerName);
         break;

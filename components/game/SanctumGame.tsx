@@ -48,6 +48,7 @@ const INITIAL_COOP_SNAPSHOT: CoopRoomSnapshot = {
   selfId: null,
   hostId: null,
   maxPlayers: MAX_PLAYERS_PER_ROOM,
+  partyScale: 1.0,
   scene: null,
   players: [],
   chat: [],
@@ -147,6 +148,7 @@ function createInitialHud(save: HeroSaveState): RuntimeHudSnapshot {
     worldRadius: 56,
     runOutcome: null,
     toastMessage: null,
+    coopPartyScale: 1.0,
   };
 }
 
@@ -276,8 +278,13 @@ export function SanctumGame() {
 
     const coopClient = new CoopClient({
       onSnapshot: (snap) => setCoopSnap(snap),
-      onPlayersChanged: (players, selfId) => {
+      onPlayersChanged: (players, selfId, hostId, partyScale) => {
         engineRef.current?.syncRemotePlayers(players, selfId);
+        engineRef.current?.setCoopAuthority(
+          Boolean(selfId),
+          Boolean(selfId && hostId && selfId === hostId),
+          partyScale
+        );
       },
       onRemoteSkillCast: (cast) => {
         engineRef.current?.playRemoteSkillVfx(cast);
@@ -285,8 +292,19 @@ export function SanctumGame() {
       onEntityHpSync: (update) => {
         engineRef.current?.applyRemoteEntityHp(update);
       },
-      onInitialEntitiesSync: (entities) => {
-        engineRef.current?.applyInitialEntitiesSync(entities);
+      onInitialEntitiesSync: (entities, stageKills, bossSpawned, partyScale) => {
+        engineRef.current?.applyInitialEntitiesSync(
+          entities,
+          stageKills,
+          bossSpawned,
+          partyScale
+        );
+      },
+      onWorldStateSync: (entities, stageKills, bossSpawned, partyScale) => {
+        engineRef.current?.applyWorldStateSync(entities, stageKills, bossSpawned, partyScale);
+      },
+      onEnemyAction: (payload) => {
+        engineRef.current?.applyRemoteEnemyAction(payload);
       },
       onSceneChanged: (scene, byPlayerName) => {
         engineRef.current?.applyCoopScene(scene, byPlayerName);
@@ -377,6 +395,12 @@ export function SanctumGame() {
       },
       onLocalEntityDamage: (dmg) => {
         coopRef.current?.sendCombatDamage(dmg);
+      },
+      onLocalWorldSync: (payload) => {
+        coopRef.current?.sendWorldSync(payload);
+      },
+      onLocalEnemyAction: (payload) => {
+        coopRef.current?.sendEnemyAction(payload);
       },
     });
 

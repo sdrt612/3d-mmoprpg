@@ -439,4 +439,5 @@ export interface RuntimeHudSnapshot {
     bossHpPctRemaining?: number;
   };
   toastMessage: string | null;
+  coopPartyScale?: number;
 }

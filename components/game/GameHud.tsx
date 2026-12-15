@@ -368,9 +368,18 @@ export function GameHud({
                   联机小队 · {coop.roomId}
                 </span>
               </div>
-              <span className="font-mono text-[10px] tabular-nums font-bold text-[#5ef2ac] shrink-0">
-                {coop.players.length}/{coop.maxPlayers}
-              </span>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <span
+                  data-testid="coop-party-scale-badge"
+                  className="px-1.5 py-0.5 text-[9px] font-mono tabular-nums font-bold bg-[#291712] border border-[#b85a35] text-[#ffc49e]"
+                  title="联机队伍动态难度倍率（2人1.5x · 3人2.0x · 4人3.0x）"
+                >
+                  怪物血攻 ×{(coop.partyScale || hud.coopPartyScale || 1).toFixed(1)}
+                </span>
+                <span className="font-mono text-[10px] tabular-nums font-bold text-[#5ef2ac]">
+                  {coop.players.length}/{coop.maxPlayers}
+                </span>
+              </div>
             </div>
 
             <div className="mt-1.5 space-y-1.5">
