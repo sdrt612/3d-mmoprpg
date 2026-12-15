@@ -1,0 +1,242 @@
+{
+  "status": "ok",
+  "source": "crab_compressed.glb",
+  "output": "public/models/crab_rigged.glb",
+  "vertices": 278563,
+  "bone_count": 22,
+  "max_weight_error": 4.440892098500626e-16,
+  "bbox_grounded": {
+    "min": [
+      -0.5929065346717834,
+      0,
+      -0.9979887008666992
+    ],
+    "max": [
+      0.5937513709068298,
+      1.1330040097236633,
+      0.9995555877685547
+    ]
+  },
+  "bones": [
+    {
+      "name": "root",
+      "parent": "",
+      "position": [
+        0,
+        0,
+        0
+      ],
+      "primary_vertices": 0
+    },
+    {
+      "name": "hip",
+      "parent": "root",
+      "position": [
+        0,
+        0.58,
+        -0.26
+      ],
+      "primary_vertices": 19340
+    },
+    {
+      "name": "spine_01",
+      "parent": "hip",
+      "position": [
+        0,
+        0.72,
+        0
+      ],
+      "primary_vertices": 14491
+    },
+    {
+      "name": "spine_02",
+      "parent": "spine_01",
+      "position": [
+        0,
+        0.8,
+        0.26
+      ],
+      "primary_vertices": 10997
+    },
+    {
+      "name": "neck",
+      "parent": "spine_02",
+      "position": [
+        0,
+        0.76,
+        0.46
+      ],
+      "primary_vertices": 23039
+    },
+    {
+      "name": "head",
+      "parent": "neck",
+      "position": [
+        0,
+        0.76,
+        0.64
+      ],
+      "primary_vertices": 31101
+    },
+    {
+      "name": "jaw",
+      "parent": "head",
+      "position": [
+        0,
+        0.52,
+        0.66
+      ],
+      "primary_vertices": 10695
+    },
+    {
+      "name": "tail_01",
+      "parent": "hip",
+      "position": [
+        0,
+        0.48,
+        -0.48
+      ],
+      "primary_vertices": 17212
+    },
+    {
+      "name": "tail_02",
+      "parent": "tail_01",
+      "position": [
+        0,
+        0.3,
+        -0.68
+      ],
+      "primary_vertices": 11203
+    },
+    {
+      "name": "tail_03",
+      "parent": "tail_02",
+      "position": [
+        0,
+        0.18,
+        -0.88
+      ],
+      "primary_vertices": 6499
+    },
+    {
+      "name": "upper_fl",
+      "parent": "spine_02",
+      "position": [
+        -0.34,
+        0.64,
+        0.28
+      ],
+      "primary_vertices": 31263
+    },
+    {
+      "name": "lower_fl",
+      "parent": "upper_fl",
+      "position": [
+        -0.4,
+        0.35,
+        0.44
+      ],
+      "primary_vertices": 12103
+    },
+    {
+      "name": "paw_fl",
+      "parent": "lower_fl",
+      "position": [
+        -0.38,
+        0.08,
+        0.58
+      ],
+      "primary_vertices": 4144
+    },
+    {
+      "name": "upper_fr",
+      "parent": "spine_02",
+      "position": [
+        0.34,
+        0.64,
+        0.28
+      ],
+      "primary_vertices": 29394
+    },
+    {
+      "name": "lower_fr",
+      "parent": "upper_fr",
+      "position": [
+        0.4,
+        0.35,
+        0.44
+      ],
+      "primary_vertices": 12269
+    },
+    {
+      "name": "paw_fr",
+      "parent": "lower_fr",
+      "position": [
+        0.38,
+        0.08,
+        0.58
+      ],
+      "primary_vertices": 4018
+    },
+    {
+      "name": "thigh_bl",
+      "parent": "hip",
+      "position": [
+        -0.23,
+        0.46,
+        -0.26
+      ],
+      "primary_vertices": 11073
+    },
+    {
+      "name": "shin_bl",
+      "parent": "thigh_bl",
+      "position": [
+        -0.24,
+        0.23,
+        -0.35
+      ],
+      "primary_vertices": 7366
+    },
+    {
+      "name": "paw_bl",
+      "parent": "shin_bl",
+      "position": [
+        -0.25,
+        0.06,
+        -0.26
+      ],
+      "primary_vertices": 2474
+    },
+    {
+      "name": "thigh_br",
+      "parent": "hip",
+      "position": [
+        0.23,
+        0.46,
+        -0.26
+      ],
+      "primary_vertices": 10165
+    },
+    {
+      "name": "shin_br",
+      "parent": "thigh_br",
+      "position": [
+        0.24,
+        0.23,
+        -0.35
+      ],
+      "primary_vertices": 7200
+    },
+    {
+      "name": "paw_br",
+      "parent": "shin_br",
+      "position": [
+        0.25,
+        0.06,
+        -0.26
+      ],
+      "primary_vertices": 2517
+    }
+  ]
+}

@@ -1,0 +1,6 @@
+{
+  "name": "暗黑纪元：裂隙编年史",
+  "description": "使用 Three.js 打造的 3D 暗黑破坏神2风格动作 MMORPG，包含多职业、技能树、套装装备、多幕史诗剧情、秘境地下城与装备交易系统。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
